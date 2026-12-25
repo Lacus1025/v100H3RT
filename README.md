@@ -1,100 +1,103 @@
+```text
+  ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
+ █                █          ▄▄    ▄▄▄▄   ▄▄▄▄  ▄▄  ▄▄ ▄▄▄▄▄  ▄▄▄▄▄▄ ▄▄▄▄▄▄
+ █  █▄       ▄    █        ▄███   ██  ██ ██  ██ ██  ██     ██ ██  ██   ██
+ █  ███▄   ▄ █ ▄  █  ██  ██  ██   ██  ██ ██  ██ ██████  ▄██▀  █████▀   ██
+ █  ██▀    █ █ █  █  ██  ██  ██   ██  ██ ██  ██ ██  ██     ██ ██ ▀█▄   ██
+ █  ▀        ▀    █   ▀██▀ ▄▄██▄▄  ▀██▀   ▀██▀  ██  ██ ▀███▀  ██  ██   ██
+  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+```
+
 # v100H3RT
 
-面向 **4×V100 SXM2 16 GiB** 的 H3 音视频生成运行时。
+在 **4 张 V100 SXM2 16 GiB** 上运行 MiniMax H3 Ref2VA。输入提示词和参考图、视频或音频，生成带声音的 MP4。
 
-> **原版 FP16 模型路径**：使用原始 DiT、Qwen、VAE 结构与检查点，加载期统一转换为受检 FP16；默认整段稠密全局注意力，无稀疏近似、无序列切分、无 FFN 分块、无推理低比特量化，保留完整跨帧可见性和原始采样语义。
+- **FP16 推理**。权重加载时转换为 FP16，主激活和卡间通信使用 FP16，矩阵乘法使用 FP32 累加。
+- **无稀疏、无分块、无分窗**。默认整段执行 DiT，使用稠密全局注意力，不对序列或 FFN 分块。每一帧都能关注整段视频、音频和文本。
+- **四卡并行**。DiT、Qwen 和视频 VAE 通过 NVLink 做四卡张量并行（TP4）。Turbo LoRA 在加载时合并到权重分片中。
 
 ## 性能
 
-### 端到端生成
+**4×V100 SXM2 16 GiB，FP16 全局注意力，无稀疏、无分块、无分窗。** 使用单张参考图、Ref8 v1.1 Turbo LoRA、8 步、固定种子 42，生成 24 fps 静音 MP4。
 
-测试配置：Ref2VA 原版 FP16 + Ref8 v1.1，720p / 5 s / 8 步，请求 120 帧，生成 124 帧后封装为 1280×720、24 fps、5 s MP4；4×V100 SXM2 16 GiB，NVLink TP4，200 W 自动时钟，seed 42，命中分卡权重包。
+*每卡限制最大功耗200 W，核心频率上限 1297 MHz。300w 1530mHz预估再次加速10%*
 
-| 阶段 | 上一版 | 当前版本 | 变化 |
-|---|---:|---:|---:|
-| 初始化 | 17.417 s | **12.732 s** | -4.685 s |
-| Prompt | 33.891 s | **24.525 s** | -9.366 s |
-| Sample（含 DiT 加载与 refiner） | 154.511 s | **138.599 s** | -15.912 s |
-| DecodeVideo | 28.264 s | **19.486 s** | -8.778 s |
-| Mux | 2.770 s | **2.589 s** | -0.181 s |
-| **端到端总耗时** | **236.853 s** | **197.932 s** | **-38.921 s（-16.43%）** |
+| 分辨率 |  时长 | 端到端耗时 | 采样峰值 / 卡 | 全程峰值 / 卡 |
+| ------ | ----: | ---------: | ------------: | ------------: |
+| 480p   |  2 秒 |    107.4 s |     10.38 GiB |     11.97 GiB |
+| 480p   |  5 秒 |    135.7 s |     10.75 GiB |     11.97 GiB |
+| 480p   | 10 秒 |    204.3 s |     11.39 GiB |     11.97 GiB |
+| 720p   |  2 秒 |    121.0 s |     10.77 GiB |     11.97 GiB |
+| 720p   |  5 秒 |    214.5 s |     11.59 GiB |     11.97 GiB |
+| 720p   | 10 秒 |    480.1 s |     13.03 GiB |     13.03 GiB |
+| 900p   |  2 秒 |    159.8 s |     11.17 GiB |     11.97 GiB |
+| 900p   |  5 秒 |    361.0 s |     12.46 GiB |     12.46 GiB |
+| 900p   | 10 秒 |    958.2 s |     14.71 GiB |     14.71 GiB |
+| 1080p  |  2 秒 |    220.6 s |     11.61 GiB |     11.97 GiB |
+| 1080p  |  5 秒 |    577.9 s |     13.42 GiB |     13.42 GiB |
+| 1080p  | 10 秒 |   显存不足 |            — |            — |
 
-当前版本中，DiT 加载与 refiner 为 **17.652 s**；8 次 DiT 前向合计 **118.764 s**，单次均值 **14.846 s**，相比上一版的平均 15.926 s 降低 6.79%。
+1080p 生成 10 秒时，仅 DiT 权重和工作区每卡就需要 **16.02 GiB**，工作区分配失败。较短视频的显存峰值主要来自 Qwen 文本编码。
 
-### 单步生成 Profile
+### 720p · 5 秒各阶段耗时
 
-720p / 5 s 形状，$T=34486$，完整分段 CUDA event 累计。随后合入的 D128 SDPA 优化将端到端中的平均单次 DiT 前向进一步降至 **14.846 s**：
+| 阶段                                     |                耗时 |
+| ---------------------------------------- | ------------------: |
+| 初始化                                   |            12.873 s |
+| 提示词编码（含 Qwen 加载）               |            30.417 s |
+| 参考图编码                               |             4.370 s |
+| 采样（含 DiT 加载和 refiner）            |           142.810 s |
+| 视频解码（含 VAE 上传）                  |            19.832 s |
+| MP4 封装                                 |             2.664 s |
+| 进程启动、退出等未单独计时的开销（差额） |             1.564 s |
+| **端到端合计**                     | **214.530 s** |
 
-| 项目 | 耗时 | 占单步 |
-|---|---:|---:|
-| 单步总耗时 | **15.7067 s** | 100% |
-| 全局注意力 SDPA 区段（含 prepare_qkv） | 10.3086 s | 65.63% |
-| QKV 投影 | 1.5007 s | 9.55% |
-| FFN | 2.5757 s | 16.40% |
-| 输出投影 | 0.4206 s | 2.68% |
-| 注意力通信 | 0.3173 s | 2.02% |
-| FFN 通信 | 0.1607 s | 1.02% |
-| 采样更新 | 0.1053 s | 0.67% |
-| 其他 | 0.3178 s | 2.02% |
+### 固定输入、换种子生成一条新视频的耗时估算
 
-### GPU 显存
+假设复用模型权重、提示词和参考图的编码结果，以及 refiner 输出，**720p 生成 5 秒视频约需 144.8 秒**。
 
-| 项目 | 占用 |
-|---|---:|
-| DiT 常驻权重 | 10,165,446,448 B / 卡（9.47 GiB） |
-| DiT 单步峰值 | 11,820 MiB / 卡 |
-| Prompt 峰值 | 12,226 MiB / 卡 |
+| 分辨率 |  时长 |  8 步采样 | 视频解码 | MP4 封装 |                合计 |
+| ------ | ----: | --------: | -------: | -------: | ------------------: |
+| 480p   |  2 秒 |  17.060 s |  4.567 s |  0.965 s |  **22.592 s** |
+| 480p   |  5 秒 |  40.133 s |  9.037 s |  1.603 s |  **50.773 s** |
+| 480p   | 10 秒 | 101.968 s | 16.076 s |  2.608 s | **120.652 s** |
+| 720p   |  2 秒 |  41.246 s |  7.247 s |  1.845 s |  **50.338 s** |
+| 720p   |  5 秒 | 126.066 s | 16.107 s |  2.664 s | **144.837 s** |
+| 720p   | 10 秒 | 372.640 s | 32.142 s |  4.084 s | **408.866 s** |
+| 900p   |  2 秒 |  76.361 s | 12.910 s |  2.476 s |  **91.747 s** |
+| 900p   |  5 秒 | 257.484 s | 29.449 s |  3.930 s | **290.863 s** |
+| 900p   | 10 秒 | 823.823 s | 58.070 s |  5.341 s | **887.234 s** |
+| 1080p  |  2 秒 | 128.575 s | 18.322 s |  2.692 s | **149.589 s** |
+| 1080p  |  5 秒 | 461.184 s | 41.603 s |  4.415 s | **507.202 s** |
 
-### 核心优势
+采样列扣除了日志中合并计时的 DiT 加载和 refiner，解码列扣除了 VAE 上传。更换提示词或参考素材时，需另计相关编码和 refiner 耗时。
 
-- **原版 FP16 质量路径**：权重、主激活和通信载荷为 FP16，矩阵乘、归约和统计使用 FP32 累加。
-- **完整全局注意力**：默认整段生成，文本、音频与视频 token 完整互相可见，不启用稀疏跳块或局部窗口近似。
-- **无分块退化**：默认不切分序列、不切分 FFN、不降低分辨率；长视频可按需显式开启 `--window` 滑窗。
-- **四卡 TP4 / NVLink**：DiT、Qwen 与视频 VAE 均按四卡分片，常驻权重在多次前向间复用。
-- **Turbo LoRA**：装载期融合进 FP16 分片，支持分代缓存与源分片恢复，采样步内无额外 LoRA 开销。
+## 模型下载
 
-## 功能
+将文件按原名保存到 `$MODEL_DIR` 下的对应目录。快速开始需要前四项，生成带声音的 MP4 时再下载音频 VAE。
 
-- 文生音视频、FL2VA 首帧/尾帧、Ref2VA 多图/视频/音频参考。
-- 4–8 步 Turbo LoRA、长视频显式分窗、流式视频/音频 VAE 解码。
-- MP4（H.264）与 WAV（32 kHz 双声道）封装，支持保存双路 latent。
-- 可选 `.h3p` 分卡权重包、文本编码缓存与多批次权重复用。
+| 文件          | 下载                                                                                                                                               | 保存目录              |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------- |
+| Ref2VA 主模型 | [DiT · BF16](https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_ref2va_pruned_bf16.safetensors)                  | `diffusion_models/` |
+| 文本编码器    | [Qwen3-VL 32B · INT4 ConvRot](https://huggingface.co/Merserk/MiniMax-H3-INT4-ConvRot/resolve/main/qwen3vl_32b_minimax_h3_int4_convrot.safetensors) | `text_encoders/`    |
+| 视频 VAE      | [Video VAE · FP16](https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_fp16.safetensors)                             | `vae/`              |
+| Turbo LoRA    | [Ref2V · 8 步 v1.1](https://huggingface.co/lightx2v/Minimax-h3-Turbo/resolve/main/minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors) | `loras/`            |
+| 音频 VAE      | [Audio VAE · FP32](https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors)                             | `vae/`              |
 
-## 环境
+## 预编译包
 
-- Linux，4×NVIDIA V100 SXM2 16 GiB，建议所选四卡两两 NVLink/NV2 直连。
-- CUDA Toolkit、驱动、cuBLAS、cuBLASLt；NCCL 为可选组件。
-- Rust（支持 edition 2024）与 Cargo。
-- FFmpeg、FFprobe（含 `libx264`）。
-- 可选 Python 3，用于参考素材回归脚本。
+[下载 Linux x86_64 · SM70 预编译包](https://github.com/Lacus1025/v100H3RT/releases/download/v0.0.1/v100h3rt-0.0.1-linux-x86_64-sm70.tar.gz) · [SHA-256 校验文件](https://github.com/Lacus1025/v100H3RT/releases/download/v0.0.1/SHA256SUMS)
 
-模型权重不随仓库分发，通过 `MODEL_DIR` 指向本地模型目录：
+预编译包适用于 glibc 2.43 及以上的 Linux 系统，需安装 NVIDIA 驱动、CUDA 12 运行库、cuBLAS、cuBLASLt、FFmpeg 和 FFprobe。解压后进入包目录，按[模型下载](#模型下载)准备权重，即可运行[快速开始](#快速开始)中的命令。请将 `libh3rt_sm70.so` 与可执行文件放在同一目录。
 
-```text
-$MODEL_DIR/
-├── diffusion_models/
-│   ├── minimax_h3_ref2va_pruned_bf16.safetensors
-│   └── minimax_h3_fl2va_pruned_int8_convrot.safetensors
-├── text_encoders/
-│   └── qwen3vl_32b_minimax_h3_int4_convrot.safetensors
-├── vae/
-│   ├── minimax_h3_video_vae_fp16.safetensors
-│   └── minimax_h3_audio_vae_fp32.safetensors
-└── loras/
-    └── minimax_h3_*.safetensors
-```
+## 环境与构建
 
-## 构建
+- Linux，4 张 V100 SXM2 16 GiB，建议四卡两两通过 NVLink 直连。
+- NVIDIA 驱动、CUDA Toolkit、cuBLAS 和 cuBLASLt，NCCL 可选。
+- 支持 Edition 2024 的 Rust 和 Cargo。
+- FFmpeg（启用 `libx264`）和 FFprobe。运行参考素材回归脚本还需要 Python 3。
 
-主机侧工具与测试：
-
-```sh
-cargo check --all-targets
-cargo build --release
-cargo test
-```
-
-V100 生产后端：
+在仓库根目录构建 V100 后端。
 
 ```sh
 cargo build --release --features sm70
@@ -102,86 +105,50 @@ cargo build --release --features sm70
 
 ## 快速开始
 
+准备一张参考图 `cat.png`，将 `MODEL_DIR` 改为本地模型目录。下面的命令会生成一段低分辨率的静音视频，适合先检查模型加载和输出。
+
 ```sh
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 export CUDA_VISIBLE_DEVICES=0,1,2,3
 export MODEL_DIR=/path/to/models
 
 target/release/v100h3rt generate \
-  --video-only --model-dir "$MODEL_DIR" --backend-config examples/h3-text.json \
-  --prompt '一只橘猫坐在窗台上，缓慢转头看向窗外。固定镜头，写实摄影。' \
-  --width 320 --height 192 --frames 39 --steps 12 --seed 42 \
-  --budget 16000000000 --output cat.mp4
+  --model-dir "$MODEL_DIR" --backend-config examples/h3-text.json \
+  --reference-image cat.png --prompt '图中的猫缓慢转头看向窗外，镜头保持固定。' \
+  --width 320 --height 192 --frames 39 --steps 8 --seed 42 \
+  --budget 16000000000 --video-only --output cat.mp4
 ```
 
-`CUDA_VISIBLE_DEVICES` 选择四张互联 GPU，CUDA 在可见集合内编号为逻辑 rank 0–3。`--video-only` 输出静音 MP4，但完整保留联合采样所需的音频 latent。
+8 步采样默认加载 Ref8 v1.1，强度为 1.0。去掉 `--video-only` 即可输出带音轨的 MP4。加上 `--save-wav` 可单独保存音轨，`--save-latent latent.safetensors` 可保存双路 latent。
 
-## 参考输入
+## 多素材参考
 
-单图参考：
+用 `--reference-image`、`--video` 和 `--audio` 传入参考素材，最多支持 9 张图片、3 段视频和 3 条独立音频。
 
-```sh
-target/release/v100h3rt generate --video-only --model-dir "$MODEL_DIR" \
-  --backend-config examples/h3-text.json --budget 16000000000 \
-  --reference-image cat.png --prompt '图中的猫缓慢转头，固定镜头。' \
-  --width 320 --height 192 --frames 39 --steps 8 --seed 42 --output single.mp4
-```
-
-- `--image`：FL2VA 首帧。
-- `--first-frame` / `--last-frame`：首尾帧条件。
-- `--reference-image`、`--video`、`--audio`：Ref2VA 参考条件，最多 9 张图、3 段视频、3 条独立音频。
-
-需要指定素材顺序或将音轨绑定到视频对象时，使用请求 JSON：
+要指定素材顺序或为某段视频绑定音轨，可按 [reference8.json](examples/reference8.json) 填写请求。先将 `references` 中的示例路径换成自己的素材路径，再运行以下命令。
 
 ```sh
-target/release/v100h3rt generate --video-only --catalog-root "$MODEL_DIR" \
+target/release/v100h3rt generate --catalog-root "$MODEL_DIR" \
   --backend-config examples/h3-text.json --request examples/reference8.json \
   --budget 16000000000
 ```
 
-参考 [`examples/reference8.json`](examples/reference8.json) 和 [`examples/first-last.json`](examples/first-last.json)。
+## 分辨率、帧数与显存
 
-## Turbo LoRA 与长视频
-
-```sh
-target/release/v100h3rt generate --video-only \
-  --model-dir "$MODEL_DIR" --backend-config examples/h3-text.json \
-  --prompt '海边日落，镜头缓慢推进。' \
-  --width 1280 --height 736 --frames 124 --steps 8 --seed 42 \
-  --lora minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors \
-  --lora-strength 1.0 --budget 16000000000 --output ref8.mp4
-```
-
-Ref2VA 8 步请求在未显式指定 `turbo` 时默认使用已登记的 Ref8 v1.1 适配器（强度 1.0、uniform Euler、视频/音频 shift 12/3）。
-
-长视频显存不足时可显式分窗：
-
-```sh
-target/release/v100h3rt generate --video-only --model-dir "$MODEL_DIR" \
-  --backend-config examples/h3-text.json --prompt '海边日落。' \
-  --width 1280 --height 736 --frames 124 --steps 8 --seed 42 \
-  --window 17:7 --budget 16000000000 --output windowed.mp4
-```
-
-`--window 窗长:重叠` 使用视频 latent 帧计。DiT 权重常驻，工作区按最大子窗规划，完整 latent 与解码输出随片长增长。
-
-## 输入输出
-
-- 宽高为 32 的倍数。
-- 24 fps 下请求 24、72、120、240 帧会生成 39、73、124、243 帧。
-- `--save-latent` 保存双路 latent，`--save-wav` 保存音轨；默认生成 MP4。
-- `--budget` 指定单卡显存预算，单位为字节。
+- 宽高均取 32 的倍数。24 fps 下，请求 24、72、120、240 帧时，模型分别生成 39、73、124、243 帧。
+- `--budget` 指定每张卡的显存预算，单位为字节。
+- 长视频显存不足时，可加上 `--window 17:7`。每个窗口包含 17 个视频 latent 帧，相邻窗口重叠 7 帧。工作区按最大窗口分配，完整 latent 和解码输出仍随片长增长。
 
 ## 缓存与环境变量
 
-| 变量 | 作用 |
-|---|---|
-| `CUDA_VISIBLE_DEVICES` | 选择四张互联 GPU |
-| `CUDA_DEVICE_ORDER` | 建议设为 `PCI_BUS_ID` |
-| `H3RT_PACK_DIR` | 保存 `.h3p` 分卡 FP16 权重包 |
-| `H3RT_PACK_MODELS` | 限制打包模型，例如 `qwen,vae` |
-| `H3RT_TEXT_CACHE_DIR` | 复用文本编码缓存 |
-| `H3RT_VAE_BLEND4` | 启用空间块边界的四块融合 |
+| 变量                     | 作用                            |
+| ------------------------ | ------------------------------- |
+| `CUDA_VISIBLE_DEVICES` | 选择四张互联 GPU                |
+| `CUDA_DEVICE_ORDER`    | 建议设为 `PCI_BUS_ID`         |
+| `H3RT_PACK_DIR`        | 保存 `.h3p` 分卡 FP16 权重包  |
+| `H3RT_PACK_MODELS`     | 限制打包模型，例如 `qwen,vae` |
+| `H3RT_TEXT_CACHE_DIR`  | 复用文本编码缓存                |
+| `H3RT_VAE_BLEND4`      | 启用空间块边界的四块融合        |
 | `H3RT_TEMPORAL_RADIUS` | 可选滑动注意力半径（latent 帧） |
 
 ## 仓库结构
@@ -198,10 +165,11 @@ tests/        单元、集成与固定样例测试
 ## 测试
 
 ```sh
+cargo check --all-targets
 cargo test
 ```
 
-SM70 测试：
+在四张 V100 上运行 SM70 测试。
 
 ```sh
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
