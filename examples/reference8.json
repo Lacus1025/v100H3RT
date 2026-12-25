@@ -1,0 +1,31 @@
+{
+  "family": "ref2va",
+  "prompt": "傍晚，镜头缓慢向前移动，风吹动树叶。",
+  "width": 320,
+  "height": 192,
+  "frames": 39,
+  "seed": 42,
+  "steps": 8,
+  "models": {
+    "dit": "diffusion_models/minimax_h3_ref2va_pruned_bf16.safetensors",
+    "text": "text_encoders/qwen3vl_32b_minimax_h3_int4_convrot.safetensors",
+    "video_vae": "vae/minimax_h3_video_vae_fp16.safetensors",
+    "audio_vae": "vae/minimax_h3_audio_vae_fp32.safetensors"
+  },
+  "references": [
+    {
+      "picture": "media/scene.png"
+    },
+    {
+      "picture": "media/subject.png"
+    },
+    {
+      "video": "media/motion.mp4",
+      "soundtrack": "media/motion.wav"
+    },
+    {
+      "audio": "media/voice.wav"
+    }
+  ],
+  "output": "reference8.mp4"
+}

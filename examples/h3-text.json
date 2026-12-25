@@ -1,0 +1,11 @@
+{
+  "text": {
+    "weights": "text_encoders/qwen3vl_32b_minimax_h3_int4_convrot.safetensors",
+    "dtype": "int4_convrot",
+    "qwen": {
+      "vocab": 151936, "layers": 50, "hidden": 5120,
+      "q_heads": 64, "kv_heads": 8, "head_dim": 128, "ffn": 25600,
+      "rope_freqs": 20, "rope_base": 5000000, "rms_eps": 0.000001
+    }
+  }
+}

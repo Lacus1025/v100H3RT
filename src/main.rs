@@ -1,0 +1,2078 @@
+//! inspect、sample 与 generate 命令行入口。
+//!
+//! - `inspect` 校验权重头与模型规格，并报告 TP4 兼容性；
+//! - `sample` 执行显式 latent 输入输出的单步或多步采样；
+//! - `generate` 解析请求与素材，按阶段运行文本、VAE、DiT 和媒体封装管线。
+//!
+//! 默认构建提供主机侧检查与 `--host-reference` 调试路径；生产生成需要
+//! `--features sm70`。退出码：成功 0，参数/请求/校验失败 1，执行失败 2。
+//! `CUDA_VISIBLE_DEVICES` 由调用方设置，程序不检查、终止或驱逐其他用户进程。
+
+use std::path::{Component, Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Instant;
+
+use v100h3rt::capability::CapabilityReport;
+use v100h3rt::config::ModelSpec;
+use v100h3rt::config::NORM_EPS;
+#[cfg(not(feature = "sm70"))]
+use v100h3rt::error::Error;
+use v100h3rt::io::Request;
+#[cfg(feature = "sm70")]
+use v100h3rt::io::write_output;
+use v100h3rt::media::tool::FfmpegTool;
+use v100h3rt::pipeline::execute::{
+    Executor, ExecutorConfig, GenerateRequest, HostReferenceSampler,
+};
+#[cfg(feature = "sm70")]
+use v100h3rt::pipeline::gpu::{AsyncMuxOptions, GpuGenerateOptions, build_gpu_executor};
+use v100h3rt::pipeline::prompt::PromptHost;
+use v100h3rt::pipeline::window::WindowPlan;
+use v100h3rt::text::bpe::{LabelSpec, Tokenizer};
+use v100h3rt::text::qwen::{Qwen, QwenConfig};
+use v100h3rt::text::vision::{Vision, VisionConfig};
+use v100h3rt::text::weights::{WeightSource, load_embeddings, load_qwen, load_vision};
+use v100h3rt::vae::audio::{
+    AudioDecoder, AudioDecoderConfig, AudioDecoderWeights, AudioEncoder, AudioEncoderConfig,
+    AudioEncoderWeights,
+};
+use v100h3rt::vae::latent::LatentStats;
+use v100h3rt::vae::video::{
+    EncoderLevel, VideoDecoder, VideoDecoderConfig, VideoDecoderWeights, VideoEncoder,
+    VideoEncoderConfig, VideoEncoderWeights,
+};
+use v100h3rt::weights::budget::Budget;
+use v100h3rt::weights::header::Index;
+use v100h3rt::weights::shard::{RANKS, ShardPlan};
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--version")
+        || args.first().map(String::as_str) == Some("-V")
+    {
+        println!("v100h3rt {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    if args.first().map(String::as_str) == Some("--help")
+        || args.first().map(String::as_str) == Some("-h")
+    {
+        print_help();
+        return ExitCode::SUCCESS;
+    }
+    if args
+        .get(1)
+        .map(|arg| arg == "--help" || arg == "-h")
+        .unwrap_or(false)
+        && matches!(
+            args.first().map(String::as_str),
+            Some("inspect" | "sample" | "generate" | "capability")
+        )
+    {
+        print_help();
+        return ExitCode::SUCCESS;
+    }
+    match args.first().map(String::as_str) {
+        Some("inspect") => run_inspect(&args[1..]),
+        Some("sample") => run_sample(&args[1..]),
+        Some("generate") => run_generate(&args[1..]),
+        Some("capability") => run_capability(),
+        _ => {
+            print_help();
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_help() {
+    eprintln!(
+        "v100h3rt {} — H3 音视频生成（4×V100 / TP4 / FP16）",
+        env!("CARGO_PKG_VERSION")
+    );
+    eprintln!("用法：");
+    eprintln!("  v100h3rt inspect --weights <model.safetensors> [--tokens <T>]");
+    eprintln!("  v100h3rt sample  --weights <...> --input <...> --steps <N> --output <...>");
+    eprintln!("  v100h3rt generate --model-dir <models> --prompt <文本> --output <out.mp4>");
+    eprintln!("        [--width 832] [--height 480] [--frames 81] [--steps 8] [--seed 42]");
+    eprintln!(
+        "        [--reference-image <png>]... [--image <png>]... [--video <mp4>]... [--audio <wav>]..."
+    );
+    eprintln!("        [--first-frame <png>] [--last-frame <png>]");
+    eprintln!("        [--lora <safetensors>] [--lora-strength 1.0] [--overwrite]");
+    eprintln!("        [--budget <bytes>] [--window <max_latent_t>[:overlap]]");
+    eprintln!("  v100h3rt generate --request <request.json> --catalog-root <models>");
+    eprintln!("        [--lora-catalog <catalog.json>] [--budget <bytes>] [--host-reference]");
+    eprintln!("        [--backend-config <json>] [--ffmpeg <bin>] [--ffprobe <bin>]");
+    eprintln!("        [--save-latent <path>] [--save-wav | --video-only] [--overwrite]");
+    eprintln!("  v100h3rt capability");
+    eprintln!("  v100h3rt --help | --version");
+    eprintln!(
+        "说明：--reference-image 始终作为 Ref2VA 参考；单张 --image 且无其它参考素材时作为首帧；多张图或配合 --video/--audio 时作为 Ref2VA 参考。"
+    );
+}
+
+struct Options {
+    weights: String,
+    tokens: usize,
+}
+
+fn parse_options(args: &[String]) -> Result<Options, String> {
+    let mut weights = None;
+    let mut tokens = 32768usize;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--weights" => {
+                weights = Some(value(args, &mut i, "--weights")?);
+            }
+            "--tokens" => {
+                let text = value(args, &mut i, "--tokens")?;
+                tokens = text
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|t| *t > 0)
+                    .ok_or_else(|| "tokens 必须为正整数".to_owned())?;
+            }
+            other => return Err(format!("未知参数 {other}")),
+        }
+        // 标志已连同取值一起消费，跳到下一个参数。
+        i += 1;
+    }
+    weights
+        .map(|weights| Options { weights, tokens })
+        .ok_or_else(|| "缺少 --weights".to_owned())
+}
+
+fn value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("缺少 {flag} 的取值"))
+}
+
+struct SampleOptions {
+    weights: String,
+    input: String,
+    steps: usize,
+    output: String,
+}
+
+fn parse_sample_options(args: &[String]) -> Result<SampleOptions, String> {
+    let mut weights = None;
+    let mut input = None;
+    let mut steps = None;
+    let mut output = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--weights" => {
+                weights = Some(value(args, &mut i, "--weights")?);
+            }
+            "--input" => {
+                input = Some(value(args, &mut i, "--input")?);
+            }
+            "--steps" => {
+                let text = value(args, &mut i, "--steps")?;
+                steps = Some(
+                    text.parse::<usize>()
+                        .ok()
+                        .filter(|s| *s > 0)
+                        .ok_or_else(|| "steps 必须为正整数".to_owned())?,
+                );
+            }
+            "--output" => {
+                output = Some(value(args, &mut i, "--output")?);
+            }
+            other => return Err(format!("未知参数 {other}")),
+        }
+        // 标志已连同取值一起消费，跳到下一个参数。
+        i += 1;
+    }
+    Ok(SampleOptions {
+        weights: weights.ok_or_else(|| "缺少 --weights".to_owned())?,
+        input: input.ok_or_else(|| "缺少 --input".to_owned())?,
+        steps: steps.ok_or_else(|| "缺少 --steps".to_owned())?,
+        output: output.ok_or_else(|| "缺少 --output".to_owned())?,
+    })
+}
+
+fn run_sample(args: &[String]) -> ExitCode {
+    let options = match parse_sample_options(args) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("sample: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let index = match Index::open(Path::new(&options.weights)) {
+        Ok(index) => index,
+        Err(error) => {
+            eprintln!("sample: 打开权重失败：{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let spec = match ModelSpec::from_header(&index) {
+        Ok(spec) => spec,
+        Err(error) => {
+            eprintln!("sample: 规格推导失败：{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(error) = spec.check_sample() {
+        eprintln!("sample: 规格检查失败：{error}");
+        return ExitCode::FAILURE;
+    }
+    let plan = match ShardPlan::build(&index, &spec) {
+        Ok(plan) => plan,
+        Err(error) => {
+            // 诊断风格对齐 inspect 的 ✗ 行；sample 路径不兼容即失败。
+            eprintln!("sample: TP4 兼容性：");
+            eprintln!("  ✗ {}", error.detail());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let input = Path::new(&options.input);
+    let request = match Request::read(input) {
+        Ok(request) => request,
+        Err(error) => {
+            eprintln!("sample: 读取 request 失败：{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // 交叉校验：Request 只保留展平 vec，context 宽度 E 需回到 request 文件头
+    // 读取（只读头，不读数据区）。
+    let request_index = match Index::open(input) {
+        Ok(request_index) => request_index,
+        Err(error) => {
+            eprintln!("sample: 读取 request 头失败：{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let context_width = request_index
+        .get("input.context")
+        .and_then(|tensor| tensor.shape.get(2).copied())
+        .unwrap_or(0);
+    if context_width != spec.text_dim {
+        eprintln!(
+            "sample: request context 宽度 {context_width} 与权重 text_dim {} 不符",
+            spec.text_dim
+        );
+        return ExitCode::FAILURE;
+    }
+    if request.video_shape[0] != spec.video_channels {
+        eprintln!(
+            "sample: request 视频通道 {} 与权重视频通道 {} 不符",
+            request.video_shape[0], spec.video_channels
+        );
+        return ExitCode::FAILURE;
+    }
+    if spec.audio_channels == 0 {
+        eprintln!("sample: 权重无音频分支，不能采样带音频的 request");
+        return ExitCode::FAILURE;
+    }
+    if request.audio_shape[0] != spec.audio_channels {
+        eprintln!(
+            "sample: request 音频通道 {} 与权重音频通道 {} 不符",
+            request.audio_shape[0], spec.audio_channels
+        );
+        return ExitCode::FAILURE;
+    }
+
+    match engine_sample(&options, &index, &plan, &request) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            // 错误带 rank 上下文时由 Display 一并打印。
+            eprintln!("sample: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `inspect` 的权重格式摘要：只依据文件头与元数据，不读取大矩阵。
+fn print_storage_format(index: &Index) {
+    use std::collections::BTreeMap;
+    use v100h3rt::weights::header::DType;
+
+    let mut counts: BTreeMap<DType, usize> = BTreeMap::new();
+    for tensor in index.tensors() {
+        *counts.entry(tensor.dtype).or_insert(0) += 1;
+    }
+    let dtypes = counts
+        .iter()
+        .map(|(dtype, count)| format!("{dtype:?}×{count}"))
+        .collect::<Vec<_>>()
+        .join("、");
+    println!("权重格式（仅头部）：");
+    println!(
+        "  文件 {}，张量 {} 个，数据区 {}",
+        index.path().display(),
+        index.tensors().len(),
+        human(index.data_length())
+    );
+    println!("  原始存储精度：{dtypes}");
+
+    let metadata = index.metadata();
+    let mut markers: BTreeMap<&str, usize> = BTreeMap::new();
+    for (_, value) in metadata {
+        for (label, needle) in [
+            ("int8_tensorwise", "int8_tensorwise"),
+            ("convrot_w4a4", "convrot_w4a4"),
+            ("w6a8_int8", "w6a8_int8"),
+            ("fp8_scaled", "fp8_scaled"),
+        ] {
+            if value.contains(needle) {
+                *markers.entry(label).or_insert(0) += 1;
+            }
+        }
+    }
+    if !markers.is_empty() {
+        let summary = markers
+            .iter()
+            .map(|(label, count)| format!("{label}×{count}"))
+            .collect::<Vec<_>>()
+            .join("、");
+        println!("  登记量化描述：{summary}");
+    }
+    if !metadata.is_empty() {
+        println!(
+            "  元数据键：{}",
+            metadata
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>()
+                .join("、")
+        );
+    }
+}
+
+/// 引擎采样入口。对 engine/metrics 的引用全部在 sm70 门控块内：默认构建
+/// 不链接 GPU 引擎，在任何设备操作之前即报不可用（预期行为，不 panic）。
+fn engine_sample(
+    options: &SampleOptions,
+    index: &Index,
+    plan: &ShardPlan,
+    request: &Request,
+) -> v100h3rt::error::Result<()> {
+    #[cfg(not(feature = "sm70"))]
+    {
+        // 默认构建不引用 engine/metrics：显式消费各参数（避免死代码告警）。
+        let _ = (options.steps, options.output.as_str(), index, plan, request);
+        return Err(Error::other(
+            "sample 需要 --features sm70 构建（原生后端说明见 原生后端实现），\
+             且需要真实 checkpoint 与 request；本构建只支持 inspect",
+        ));
+    }
+
+    #[cfg(feature = "sm70")]
+    {
+        let mut engine = v100h3rt::engine::Engine::new(
+            index,
+            plan,
+            request.context.as_slice(),
+            request.video.as_slice(),
+            request.video_shape,
+            request.audio.as_slice(),
+            request.audio_shape,
+            request.shift_video,
+            request.shift_audio,
+        )?;
+        let (output, report) = engine.sample(options.steps)?;
+        write_output(
+            Path::new(&options.output),
+            &output.video,
+            request.video_shape,
+            &output.audio,
+            request.audio_shape,
+            options.steps,
+            request.shift_video,
+            request.shift_audio,
+        )?;
+        println!("{}", report.render());
+        Ok(())
+    }
+}
+
+fn run_inspect(args: &[String]) -> ExitCode {
+    let options = match parse_options(args) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let index = match Index::open(Path::new(&options.weights)) {
+        Ok(index) => index,
+        Err(error) => {
+            eprintln!("打开权重失败：{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    print_storage_format(&index);
+    let spec = match ModelSpec::from_header(&index) {
+        Ok(spec) => spec,
+        Err(error) => {
+            eprintln!("规格推导失败：{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    print_identification(&spec);
+
+    let plan = match ShardPlan::build(&index, &spec) {
+        Ok(plan) => Some(plan),
+        Err(error) => {
+            println!("\nTP4 兼容性：");
+            println!("  ✗ {}", error.detail());
+            None
+        }
+    };
+
+    if let Some(plan) = &plan {
+        print_compatibility(&plan);
+        print_weights(&plan);
+    }
+    if let Some(plan) = &plan {
+        let budget = Budget::estimate(plan, options.tokens);
+        print_budget(&budget, options.tokens);
+    }
+
+    if !spec.diagnostics.is_empty() {
+        println!("\n诊断：");
+        for item in &spec.diagnostics {
+            println!("  - {item}");
+        }
+    }
+    if !spec.unclassified.is_empty() {
+        println!("\n未分类权重（{} 项，按复制计）：", spec.unclassified.len());
+        for key in &spec.unclassified {
+            println!("  - {key}");
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn print_identification(spec: &ModelSpec) {
+    println!("模型识别：");
+    println!(
+        "  hidden {}，inner {}，{} 头 × {}，FFN {}",
+        spec.hidden, spec.inner, spec.heads, spec.head_dim, spec.ffn
+    );
+    println!(
+        "  主干 {} 层，refiner {} 层，文本 {} 维",
+        spec.layers, spec.refiner_layers, spec.text_dim
+    );
+    println!(
+        "  视频 {} 通道，音频 {} 通道，adaln 表 {}×{}，频率 {}（旋转前缀 {}）",
+        spec.video_channels,
+        spec.audio_channels,
+        spec.adaln_grid,
+        spec.adaln_rank,
+        spec.rope_frequencies,
+        spec.rope_prefix()
+    );
+    println!(
+        "  输出头 {}，前缀 {:?}，epsilon {NORM_EPS:e}",
+        spec.video_out_heads, spec.prefix
+    );
+}
+
+fn print_compatibility(plan: &ShardPlan) {
+    println!("\nTP4 兼容性：");
+    println!(
+        "  ✓ 头数 {} 可整除（每卡 {} 头）",
+        plan.spec.heads,
+        plan.spec.heads / RANKS
+    );
+    println!(
+        "  ✓ FFN {} 可整除（每卡 {}）",
+        plan.spec.ffn,
+        plan.spec.ffn / RANKS
+    );
+}
+
+fn print_weights(plan: &ShardPlan) {
+    println!("\n每卡权重（FP16、16 字节对齐）：");
+    println!("  主干大矩阵  {}", human(plan.per_rank_main_bytes));
+    println!("  复制张量    {}", human(plan.per_rank_replicated_bytes));
+    if plan.per_rank_unclassified_bytes > 0 {
+        println!("  未分类      {}", human(plan.per_rank_unclassified_bytes));
+    }
+    println!("  每卡合计    {}", human(plan.per_rank_weight_bytes));
+}
+
+fn print_budget(budget: &Budget, tokens: usize) {
+    println!("\n预算（T={tokens}，FP16）：");
+    println!("  常驻        {}", human(budget.resident));
+    let (phase, bytes) = budget
+        .phases
+        .iter()
+        .max_by_key(|(_, bytes)| *bytes)
+        .copied()
+        .unwrap_or(("无", 0));
+    println!("  临时峰值    {}（{phase}）", human(bytes));
+    for (name, bytes) in &budget.phases {
+        println!("    {name:<8} {}", human(*bytes));
+    }
+    println!("  通信        {}（原地 SUM）", human(budget.comm));
+    println!("  安全余量    {}", human(budget.reserve));
+    println!("  单卡峰值    {}", human(budget.peak));
+    for item in &budget.unknown {
+        println!("  待在目标机测量：{item}");
+    }
+}
+
+fn human(bytes: usize) -> String {
+    let gib = bytes as f64 / (1 << 30) as f64;
+    if bytes >= 1 << 30 {
+        format!("{gib:.3} GiB")
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1 << 20) as f64)
+    }
+}
+
+// ===========================================================================
+// generate：请求 → 校验 → 阶段计划 → 执行
+// ===========================================================================
+//
+// 退出码：0 = 成功；1 = 参数/请求/校验失败；2 = 执行失败（含“GPU 执行
+// 未接通”）。生产路径不静默跑 CPU 回退；主机参考前向只在
+// 显式 --host-reference 调试开关下允许（且须 --backend-config 显式声明
+// 结构，不猜 checkpoint）。不检查/不终止/不驱逐其他用户 GPU 进程；
+// CUDA_VISIBLE_DEVICES 由调用方传。
+
+#[derive(Clone, Debug)]
+struct DirectGenerateOptions {
+    prompt: String,
+    width: usize,
+    height: usize,
+    frames: usize,
+    steps: usize,
+    seed: u64,
+    output: String,
+    images: Vec<String>,
+    reference_image: bool,
+    videos: Vec<String>,
+    audios: Vec<String>,
+    first_frame: Option<String>,
+    last_frame: Option<String>,
+    lora: Option<String>,
+    lora_strength: f32,
+}
+
+#[derive(Clone, Debug)]
+enum GenerateSource {
+    Request(String),
+    Direct(DirectGenerateOptions),
+}
+
+struct GenerateOptions {
+    source: GenerateSource,
+    catalog_root: String,
+    lora_catalog: Option<String>,
+    ffmpeg: Option<String>,
+    ffprobe: Option<String>,
+    budget: usize,
+    host_reference: bool,
+    backend_config: Option<String>,
+    save_latent: Option<String>,
+    save_wav: bool,
+    video_only: bool,
+    /// 分窗：每窗最大 latent 帧 + 重叠 latent 帧。
+    window: Option<(usize, usize)>,
+    overwrite: bool,
+}
+
+/// capability：逐项能力报告
+/// 已编译 / 依赖 / 实际选用 / 禁用原因）。默认执行计划配置（选择随配置）。
+fn run_capability() -> ExitCode {
+    let report = CapabilityReport::collect_default();
+    println!("{}", report.render());
+    ExitCode::SUCCESS
+}
+
+fn parse_generate_options(args: &[String]) -> Result<GenerateOptions, String> {
+    let mut request = None;
+    let mut prompt = None;
+    let mut width = 832usize;
+    let mut height = 480usize;
+    let mut frames = 81usize;
+    let mut steps = 8usize;
+    let mut seed = 0u64;
+    let mut output = None;
+    let mut images = Vec::new();
+    let mut reference_image = false;
+    let mut videos = Vec::new();
+    let mut audios = Vec::new();
+    let mut first_frame = None;
+    let mut last_frame = None;
+    let mut lora = None;
+    let mut lora_strength = None;
+    let mut direct_seen = false;
+    let mut catalog_root = None;
+    let mut lora_catalog = None;
+    let mut ffmpeg = None;
+    let mut ffprobe = None;
+    let mut budget = 0usize;
+    let mut host_reference = false;
+    let mut backend_config = None;
+    let mut save_latent = None;
+    let mut save_wav = false;
+    let mut video_only = false;
+    let mut window = None;
+    let mut overwrite = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--request" => request = Some(value(args, &mut i, "--request")?),
+            "--catalog-root" | "--model-dir" => {
+                catalog_root = Some(value(args, &mut i, "--model-dir/--catalog-root")?)
+            }
+            "--prompt" => {
+                direct_seen = true;
+                prompt = Some(value(args, &mut i, "--prompt")?);
+            }
+            "--width" => {
+                direct_seen = true;
+                width = parse_positive_usize(&value(args, &mut i, "--width")?, "width")?;
+            }
+            "--height" => {
+                direct_seen = true;
+                height = parse_positive_usize(&value(args, &mut i, "--height")?, "height")?;
+            }
+            "--frames" => {
+                direct_seen = true;
+                frames = parse_positive_usize(&value(args, &mut i, "--frames")?, "frames")?;
+            }
+            "--steps" => {
+                direct_seen = true;
+                steps = parse_positive_usize(&value(args, &mut i, "--steps")?, "steps")?;
+            }
+            "--seed" => {
+                direct_seen = true;
+                let text = value(args, &mut i, "--seed")?;
+                seed = text
+                    .parse::<u64>()
+                    .map_err(|_| "seed 必须是非负整数（u64）".to_owned())?;
+            }
+            "--output" => {
+                direct_seen = true;
+                output = Some(value(args, &mut i, "--output")?);
+            }
+            "--reference-image" => {
+                direct_seen = true;
+                reference_image = true;
+                images.push(value(args, &mut i, "--reference-image")?);
+            }
+            "--image" => {
+                direct_seen = true;
+                images.push(value(args, &mut i, "--image")?);
+            }
+            "--video" => {
+                direct_seen = true;
+                videos.push(value(args, &mut i, "--video")?);
+            }
+            "--audio" => {
+                direct_seen = true;
+                audios.push(value(args, &mut i, "--audio")?);
+            }
+            "--first-frame" => {
+                direct_seen = true;
+                first_frame = Some(value(args, &mut i, "--first-frame")?);
+            }
+            "--last-frame" => {
+                direct_seen = true;
+                last_frame = Some(value(args, &mut i, "--last-frame")?);
+            }
+            "--lora" => {
+                direct_seen = true;
+                lora = Some(value(args, &mut i, "--lora")?);
+            }
+            "--lora-strength" => {
+                direct_seen = true;
+                let text = value(args, &mut i, "--lora-strength")?;
+                let strength = text
+                    .parse::<f32>()
+                    .map_err(|_| "lora-strength 必须是有限正数".to_owned())?;
+                if !strength.is_finite() || strength <= 0.0 {
+                    return Err("lora-strength 必须是有限正数".to_owned());
+                }
+                lora_strength = Some(strength);
+            }
+            "--lora-catalog" => lora_catalog = Some(value(args, &mut i, "--lora-catalog")?),
+            "--ffmpeg" => ffmpeg = Some(value(args, &mut i, "--ffmpeg")?),
+            "--ffprobe" => ffprobe = Some(value(args, &mut i, "--ffprobe")?),
+            "--budget" => {
+                let text = value(args, &mut i, "--budget")?;
+                budget = text
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|b| *b > 0)
+                    .ok_or_else(|| "budget 必须为正整数（字节）".to_owned())?;
+            }
+            "--host-reference" => host_reference = true,
+            "--backend-config" => backend_config = Some(value(args, &mut i, "--backend-config")?),
+            "--save-latent" => save_latent = Some(value(args, &mut i, "--save-latent")?),
+            "--save-wav" => save_wav = true,
+            "--video-only" => video_only = true,
+            "--overwrite" | "--force" => overwrite = true,
+            "--window" => {
+                let text = value(args, &mut i, "--window")?;
+                let (max_t_text, overlap_text) = match text.split_once(':') {
+                    Some((max_t, overlap)) => (max_t, overlap),
+                    // 重叠缺省 2（多窗合法重叠须 ≡ 2 (mod 5)，2 为最小值）。
+                    None => (text.as_str(), "2"),
+                };
+                let max_t = max_t_text
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|t| *t >= 2)
+                    .ok_or_else(|| "--window 每窗最大 latent 帧须为 ≥2 的整数".to_owned())?;
+                let overlap = overlap_text
+                    .parse::<usize>()
+                    .ok()
+                    .ok_or_else(|| "--window 重叠须为非负整数（缺省 2）".to_owned())?;
+                window = Some((max_t, overlap));
+            }
+            other => return Err(format!("未知参数 {other}")),
+        }
+        // 标志已连同取值一起消费，跳到下一个参数。
+        i += 1;
+    }
+    let source = if let Some(request) = request {
+        if direct_seen {
+            return Err("--request 不能与命令行生成参数混用（请把高级配置写入 JSON）".to_owned());
+        }
+        GenerateSource::Request(request)
+    } else {
+        if lora_strength.is_some() && lora.is_none() {
+            return Err("--lora-strength 需要同时指定 --lora".to_owned());
+        }
+        GenerateSource::Direct(DirectGenerateOptions {
+            prompt: prompt.ok_or_else(|| "缺少 --prompt".to_owned())?,
+            width,
+            height,
+            frames,
+            steps,
+            seed,
+            output: output.ok_or_else(|| "缺少 --output".to_owned())?,
+            images,
+            reference_image,
+            videos,
+            audios,
+            first_frame,
+            last_frame,
+            lora,
+            lora_strength: lora_strength.unwrap_or(1.0),
+        })
+    };
+    if video_only && save_wav {
+        return Err("--video-only 不能与 --save-wav 同用".into());
+    }
+    Ok(GenerateOptions {
+        source,
+        catalog_root: catalog_root.ok_or_else(|| "缺少 --model-dir/--catalog-root".to_owned())?,
+        lora_catalog,
+        ffmpeg,
+        ffprobe,
+        budget,
+        host_reference,
+        backend_config,
+        save_latent,
+        save_wav,
+        video_only,
+        window,
+        overwrite,
+    })
+}
+
+fn parse_positive_usize(text: &str, name: &str) -> Result<usize, String> {
+    text.parse::<usize>()
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or_else(|| format!("{name} 必须为正整数"))
+}
+
+/// 直接命令行参数生成的临时请求文件；执行结束前保持其目录存在，
+/// 使 `GenerateRequest` 的相对素材路径基准始终有效。
+struct TempRequest {
+    dir: PathBuf,
+}
+
+impl Drop for TempRequest {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn json_quote(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn absolute_lexical(path: &str, cwd: &Path) -> Result<PathBuf, String> {
+    let input = Path::new(path);
+    let joined = if input.is_absolute() {
+        input.to_path_buf()
+    } else {
+        cwd.join(input)
+    };
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    Ok(normalized)
+}
+
+fn relative_path(from_dir: &Path, target: &Path) -> Result<String, String> {
+    let from: Vec<_> = from_dir.components().collect();
+    let to: Vec<_> = target.components().collect();
+    let mut common = 0usize;
+    while common < from.len() && common < to.len() && from[common] == to[common] {
+        common += 1;
+    }
+    if common == 0 {
+        return Err(format!(
+            "无法把 {} 表示为 {} 的相对路径",
+            target.display(),
+            from_dir.display()
+        ));
+    }
+    let mut out = PathBuf::new();
+    for _ in common..from.len() {
+        out.push("..");
+    }
+    for component in &to[common..] {
+        out.push(component.as_os_str());
+    }
+    let text = out.to_string_lossy().replace('\\', "/");
+    if text.is_empty() {
+        Ok(".".to_owned())
+    } else {
+        Ok(text)
+    }
+}
+
+fn rel_model_path(root: &Path, path: &Path) -> Result<String, String> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| format!("模型 {} 不在模型目录 {} 内", path.display(), root.display()))?;
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            _ => return Err(format!("模型路径 {} 含非法分量", relative.display())),
+        }
+    }
+    if parts.is_empty() {
+        return Err("模型相对路径为空".to_owned());
+    }
+    Ok(parts.join("/"))
+}
+
+fn model_candidates(root: &Path, subdir: &str) -> Vec<PathBuf> {
+    let mut dirs = vec![root.join(subdir)];
+    if subdir.is_empty() {
+        dirs = vec![root.to_path_buf()];
+    }
+    let mut out = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .map(|ext| ext.eq_ignore_ascii_case("safetensors"))
+                    .unwrap_or(false)
+            {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn pick_model(
+    root: &Path,
+    subdir: &str,
+    preferred: &[&str],
+    required_tokens: &[&str],
+    label: &str,
+) -> Result<PathBuf, String> {
+    for name in preferred {
+        let path = root.join(subdir).join(name);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    let mut candidates = model_candidates(root, subdir);
+    if !required_tokens.is_empty() {
+        candidates.retain(|path| {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            required_tokens.iter().all(|token| name.contains(token))
+        });
+    }
+    candidates.first().cloned().ok_or_else(|| {
+        format!(
+            "自动识别 {label} 失败：在 {} 下未找到匹配的 safetensors 文件",
+            root.join(subdir).display()
+        )
+    })
+}
+
+fn discover_direct_models(
+    root: &Path,
+    family: v100h3rt::pipeline::Family,
+    video_only: bool,
+) -> Result<v100h3rt::pipeline::execute::Models, String> {
+    use v100h3rt::pipeline::Family;
+    let dit = match family {
+        Family::Fl2va => pick_model(
+            root,
+            "diffusion_models",
+            &["minimax_h3_fl2va_pruned_int8_convrot.safetensors"],
+            &["fl2va"],
+            "FL2VA DiT",
+        ),
+        Family::Ref2va => pick_model(
+            root,
+            "diffusion_models",
+            &[
+                "minimax_h3_ref2va_pruned_bf16.safetensors",
+                "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+            ],
+            &["ref2va"],
+            "Ref2VA DiT",
+        ),
+    }?;
+    let text = pick_model(
+        root,
+        "text_encoders",
+        &["qwen3vl_32b_minimax_h3_int4_convrot.safetensors"],
+        &["qwen"],
+        "Qwen 文本编码器",
+    )?;
+    let video_vae = pick_model(
+        root,
+        "vae",
+        &["minimax_h3_video_vae_fp16.safetensors"],
+        &["video"],
+        "视频 VAE",
+    )?;
+    // JSON v1 要求四个相对路径。纯视频仅保留清单路径，不探测或依赖音频文件。
+    let audio_name = "minimax_h3_audio_vae_fp32.safetensors";
+    let audio_vae = if video_only {
+        root.join("vae").join(audio_name)
+    } else {
+        pick_model(root, "vae", &[audio_name], &["audio"], "音频 VAE")?
+    };
+    Ok(v100h3rt::pipeline::execute::Models {
+        dit: rel_model_path(root, &dit)?,
+        text: rel_model_path(root, &text)?,
+        video_vae: rel_model_path(root, &video_vae)?,
+        audio_vae: rel_model_path(root, &audio_vae)?,
+    })
+}
+
+fn find_file_recursive(root: &Path, target_name: &str, depth: usize) -> Option<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return None;
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in &entries {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .map(|name| name.to_string_lossy() == target_name)
+                .unwrap_or(false)
+        {
+            return Some(path);
+        }
+    }
+    if depth == 0 {
+        return None;
+    }
+    for entry in entries {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_file_recursive(&path, target_name, depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_lora_path(root: &Path, input: &str, cwd: &Path) -> Result<String, String> {
+    let raw = Path::new(input);
+    let direct = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        root.join(raw)
+    };
+    let path = if direct.is_file() {
+        direct
+    } else if !raw.is_absolute() && root.join("loras").join(raw).is_file() {
+        root.join("loras").join(raw)
+    } else if let Some(name) = raw.file_name().and_then(|name| name.to_str()) {
+        find_file_recursive(root, name, 3).ok_or_else(|| {
+            format!(
+                "Turbo LoRA 文件不存在：{}（已在 {} 下查找）",
+                input,
+                root.display()
+            )
+        })?
+    } else {
+        let absolute = absolute_lexical(input, cwd)?;
+        if absolute.is_file() {
+            absolute
+        } else {
+            return Err(format!("Turbo LoRA 文件不存在：{input}"));
+        }
+    };
+    let absolute_root = absolute_lexical(&root.to_string_lossy(), cwd)?;
+    let absolute_path = absolute_lexical(&path.to_string_lossy(), cwd)?;
+    rel_model_path(&absolute_root, &absolute_path)
+}
+
+fn build_direct_request(
+    direct: &DirectGenerateOptions,
+    model_dir: &str,
+    video_only: bool,
+) -> Result<(GenerateRequest, TempRequest), String> {
+    use v100h3rt::pipeline::Family;
+    let cwd = std::env::current_dir().map_err(|error| format!("读取当前目录失败：{error}"))?;
+    let root = absolute_lexical(model_dir, &cwd)?;
+    if !root.is_dir() {
+        return Err(format!("模型目录不存在或不是目录：{}", root.display()));
+    }
+
+    let mut images = direct.images.clone();
+    let mut first_frame = direct.first_frame.clone();
+    let last_frame = direct.last_frame.clone();
+    let has_explicit_keyframe = first_frame.is_some() || last_frame.is_some();
+    let has_other_reference = !direct.videos.is_empty() || !direct.audios.is_empty();
+    if !direct.reference_image
+        && images.len() == 1
+        && !has_other_reference
+        && !has_explicit_keyframe
+    {
+        first_frame = images.pop();
+    }
+    let has_references = !images.is_empty() || has_other_reference;
+    if (first_frame.is_some() || last_frame.is_some()) && has_references {
+        return Err("首尾帧与多素材参考不能混用（FL2VA 与 Ref2VA 是不同家族）".to_owned());
+    }
+    let family = if has_references {
+        Family::Ref2va
+    } else {
+        Family::Fl2va
+    };
+    let models = discover_direct_models(&root, family, video_only)?;
+    let turbo = match &direct.lora {
+        Some(lora) => Some((resolve_lora_path(&root, lora, &cwd)?, direct.lora_strength)),
+        None => None,
+    };
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let temp_dir =
+        std::env::temp_dir().join(format!("v100h3rt-request-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&temp_dir).map_err(|error| format!("创建临时请求目录失败：{error}"))?;
+    let temp = TempRequest { dir: temp_dir };
+    let to_request_path = |path: &str| -> Result<String, String> {
+        let absolute = absolute_lexical(path, &cwd)?;
+        relative_path(&temp.dir, &absolute)
+    };
+
+    let output_abs = absolute_lexical(&direct.output, &cwd)?;
+    if output_abs.is_dir() {
+        let _ = std::fs::remove_dir_all(&temp.dir);
+        return Err(format!("输出路径是目录：{}", output_abs.display()));
+    }
+    let output_rel = relative_path(&temp.dir, &output_abs)?;
+    let mut fields = vec![
+        format!(
+            "\"family\":{}",
+            json_quote(match family {
+                Family::Fl2va => "fl2va",
+                Family::Ref2va => "ref2va",
+            })
+        ),
+        format!("\"prompt\":{}", json_quote(&direct.prompt)),
+        format!("\"width\":{}", direct.width),
+        format!("\"height\":{}", direct.height),
+        format!("\"frames\":{}", direct.frames),
+        format!("\"seed\":{}", direct.seed),
+        format!("\"steps\":{}", direct.steps),
+        format!(
+            "\"models\":{{\"dit\":{},\"text\":{},\"video_vae\":{},\"audio_vae\":{}}}",
+            json_quote(&models.dit),
+            json_quote(&models.text),
+            json_quote(&models.video_vae),
+            json_quote(&models.audio_vae)
+        ),
+        format!("\"output\":{}", json_quote(&output_rel)),
+    ];
+    if let Some((path, strength)) = turbo {
+        fields.push(format!(
+            "\"turbo\":{{\"path\":{},\"strength\":{}}}",
+            json_quote(&path),
+            strength
+        ));
+    }
+    if let Some(frame) = &first_frame {
+        fields.push(format!(
+            "\"first_frame\":{}",
+            json_quote(&to_request_path(frame)?)
+        ));
+    }
+    if let Some(frame) = &last_frame {
+        fields.push(format!(
+            "\"last_frame\":{}",
+            json_quote(&to_request_path(frame)?)
+        ));
+    }
+    if has_references {
+        let mut references = Vec::new();
+        for picture in &images {
+            references.push(format!(
+                "{{\"picture\":{}}}",
+                json_quote(&to_request_path(picture)?)
+            ));
+        }
+        for video in &direct.videos {
+            references.push(format!(
+                "{{\"video\":{}}}",
+                json_quote(&to_request_path(video)?)
+            ));
+        }
+        for audio in &direct.audios {
+            references.push(format!(
+                "{{\"audio\":{}}}",
+                json_quote(&to_request_path(audio)?)
+            ));
+        }
+        fields.push(format!("\"references\":[{}]", references.join(",")));
+    }
+    let body = format!("{{{}}}", fields.join(","));
+    let request_path = temp.dir.join("request.json");
+    std::fs::write(&request_path, body).map_err(|error| format!("写入临时请求失败：{error}"))?;
+    let mut request = GenerateRequest::read(&request_path).map_err(|error| error.to_string())?;
+    // 临时目录退出即删，报告中的成品路径不能再通过该目录的 .. 解析。
+    request.output = output_abs;
+    Ok((request, temp))
+}
+
+fn ensure_output_available(
+    request: &GenerateRequest,
+    options: &GenerateOptions,
+) -> Result<(), String> {
+    if options.overwrite {
+        return Ok(());
+    }
+    let mut paths = vec![request.output_abs()];
+    if options.save_wav {
+        paths.push(request.output_abs().with_extension("wav"));
+    }
+    if let Some(latent) = &options.save_latent {
+        let cwd = std::env::current_dir().map_err(|error| format!("读取当前目录失败：{error}"))?;
+        paths.push(absolute_lexical(latent, &cwd)?);
+    }
+    for path in paths {
+        if path.exists() {
+            return Err(format!(
+                "输出文件已存在：{}；使用 --overwrite 允许替换（失败时保留旧文件）",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_generate_preflight(
+    request: &GenerateRequest,
+    options: &GenerateOptions,
+) -> Result<(), String> {
+    request
+        .check_media_files()
+        .map_err(|error| error.to_string())?;
+    let root = Path::new(&options.catalog_root);
+    for (name, relative) in [
+        ("dit", &request.models.dit),
+        ("text", &request.models.text),
+        ("video_vae", &request.models.video_vae),
+        ("audio_vae", &request.models.audio_vae),
+    ] {
+        if options.video_only && !request.has_audio() && name == "audio_vae" {
+            continue;
+        }
+        let path = root.join(relative);
+        if !path.is_file() {
+            return Err(format!("模型文件缺失（models.{name}）：{}", path.display()));
+        }
+    }
+    if request.turbo.is_some() {
+        let catalog_path = options
+            .lora_catalog
+            .as_deref()
+            .unwrap_or("catalog/v100.json");
+        let catalog = v100h3rt::lora::parse::Catalog::load(Path::new(catalog_path))
+            .map_err(|error| format!("读取 LoRA 登记表 {catalog_path} 失败：{error}"))?;
+        request
+            .validate_turbo(&catalog)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn run_generate(args: &[String]) -> ExitCode {
+    let options = match parse_generate_options(args) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("generate: {message}");
+            return ExitCode::from(1);
+        }
+    };
+    // 解析 + 校验（家族/几何/素材上限/turbo 强度/跨家族混用，均带诊断）。
+    let mut _request_temp: Option<TempRequest> = None;
+    let request = match &options.source {
+        GenerateSource::Request(path) => match GenerateRequest::read(Path::new(path)) {
+            Ok(request) => request,
+            Err(error) => {
+                eprintln!("generate: {error}");
+                return ExitCode::from(1);
+            }
+        },
+        GenerateSource::Direct(direct) => {
+            match build_direct_request(direct, &options.catalog_root, options.video_only) {
+                Ok((request, temp)) => {
+                    _request_temp = Some(temp);
+                    request
+                }
+                Err(error) => {
+                    eprintln!("generate: {error}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    };
+    if let Err(message) = ensure_output_available(&request, &options) {
+        eprintln!("generate: {message}");
+        return ExitCode::from(1);
+    }
+    if let Err(message) = validate_generate_preflight(&request, &options) {
+        eprintln!("generate: 预检查失败：{message}");
+        return ExitCode::from(1);
+    }
+    let started = Instant::now();
+    print_stage_plan(&request);
+    let mut executor = if options.host_reference {
+        match build_host_executor(&request, &options) {
+            Ok(executor) => executor,
+            Err(message) => {
+                eprintln!("generate: {message}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        #[cfg(not(feature = "sm70"))]
+        {
+            // 默认构建无 GPU 后端：停在执行之前，不静默跑 CPU。
+            println!("GPU 执行需要 --features sm70 构建（项目内 native 运行时与 CUDA 工具链）");
+            println!(
+                "主机参考前向仅允许 --host-reference 调试开关（且须 --backend-config 声明结构）"
+            );
+            println!("CUDA_VISIBLE_DEVICES 由调用方传；本 CLI 不调度显卡、不动其他用户进程");
+            return ExitCode::from(2);
+        }
+        #[cfg(feature = "sm70")]
+        {
+            match build_gpu_generate_executor(&request, &options) {
+                Ok(executor) => executor,
+                Err(message) => {
+                    eprintln!("generate: {message}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    };
+    if options.host_reference && options.video_only {
+        executor.video_only(options.overwrite);
+    }
+    eprintln!("阶段计时 初始化 {:.3} s", started.elapsed().as_secs_f64());
+    match executor.run() {
+        Ok(report) => {
+            print_generate_report(&report);
+            println!("  耗时：{:.3} s", started.elapsed().as_secs_f64());
+            ExitCode::SUCCESS
+        }
+        Err(stage_error) => {
+            eprintln!(
+                "generate: 阶段 {:?} 执行失败：{}",
+                stage_error.stage, stage_error.source
+            );
+            if stage_error.requested_bytes > 0 {
+                eprintln!("  本次申请：{} 字节", stage_error.requested_bytes);
+            }
+            eprintln!("  耗时：{:.3} s", started.elapsed().as_secs_f64());
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// 阶段计划打印（mode/家族/网格/阶段序列/素材/输出）。
+fn print_stage_plan(request: &GenerateRequest) {
+    println!(
+        "请求：family {:?}，mode {:?}，\"{}\"",
+        request.family,
+        request.mode(),
+        request.prompt
+    );
+    println!(
+        "  几何：{}×{}，请求 {} 帧 → 网格 F={}, T_v={}, T_a={}，视频 token {}",
+        request.width,
+        request.height,
+        request.frames_req,
+        request.grid.frames,
+        request.grid.video_t,
+        request.grid.audio_t,
+        request.grid.video_tokens
+    );
+    if let Some(turbo) = &request.turbo {
+        println!("  turbo：{}（strength {}）", turbo.path, turbo.strength);
+    }
+    let (pictures, clips, audios) = request.reference_counts();
+    if pictures + clips + audios > 0 {
+        println!("  素材：图 {pictures}，剪辑 {clips}，独立音频 {audios}");
+    }
+    println!("  输出：{}", request.output_abs().display());
+}
+
+/// 运行报告打印。
+fn print_generate_report(report: &v100h3rt::pipeline::execute::GenerateReport) {
+    println!("执行完成：");
+    println!("  mode {:?}，family {:?}", report.mode, report.family);
+    println!(
+        "  阶段：{}",
+        report
+            .stages
+            .iter()
+            .map(|stage| format!("{stage:?}"))
+            .collect::<Vec<_>>()
+            .join(" → ")
+    );
+    println!(
+        "  帧 {}（请求 {}），音频 {} 样本，token {}",
+        report.frames_actual, report.frames_requested, report.audio_samples, report.token_total
+    );
+    println!("  输出：{}", report.output.display());
+    if let Some(latent) = &report.latent_output {
+        println!("  latent：{}", latent.display());
+    }
+    if let Some(wav) = &report.wav_output {
+        println!("  wav：{}", wav.display());
+    }
+    if !report.window_summaries.is_empty() {
+        println!("  分窗：");
+        for summary in &report.window_summaries {
+            println!(
+                "    窗 {}：latent {} 帧 / 像素 {} 帧 / 音频 {} 样本 / token {} / {} 步",
+                summary.window,
+                summary.latent_frames,
+                summary.frames,
+                summary.audio_samples,
+                summary.token_total,
+                summary.steps
+            );
+        }
+        if let Some(continuity) = &report.continuity {
+            for pair in &continuity.pairs {
+                println!(
+                    "    窗 {}→{} 重叠区：视频 rel-L2 {:.2e} / 余弦 {:.6}，音频 rel-L2 {:.2e} / 余弦 {:.6}",
+                    pair.prev,
+                    pair.next,
+                    pair.continuity.rel_l2_video,
+                    pair.continuity.cosine_video,
+                    pair.continuity.rel_l2_audio,
+                    pair.continuity.cosine_audio
+                );
+            }
+            for (window_index, check) in continuity.av_sync.iter().enumerate() {
+                if !check.ok {
+                    println!(
+                        "    窗 {} 声画同步 ✗：规划音频区间 [ {}, {} )，实际 {} 样本",
+                        window_index,
+                        check.expected_audio.0,
+                        check.expected_audio.1,
+                        check.actual_audio_samples
+                    );
+                }
+            }
+        }
+    }
+}
+
+// ---------------- --host-reference 后端构造（结构显式声明，不猜） ----------------
+
+type JsonValue = v100h3rt::json::Value;
+
+fn json_object<'a>(value: &'a JsonValue, key: &str) -> Result<&'a JsonValue, String> {
+    let item = value
+        .get(key)
+        .ok_or_else(|| format!("backend-config 缺字段 {key:?}"))?;
+    if item.as_object().is_none() {
+        return Err(format!("backend-config 字段 {key:?} 必须是对象"));
+    }
+    Ok(item)
+}
+
+fn json_str(value: &JsonValue, key: &str) -> Result<String, String> {
+    value
+        .get(key)
+        .and_then(|value| value.as_str())
+        .map(|text| text.to_owned())
+        .ok_or_else(|| format!("backend-config 缺字符串字段 {key:?}"))
+}
+
+fn json_usize(value: &JsonValue, key: &str, scope: &str) -> Result<usize, String> {
+    value
+        .get(key)
+        .and_then(|value| value.as_u64())
+        .map(|number| number as usize)
+        .ok_or_else(|| format!("backend-config {scope}.{key} 必须是非负整数"))
+}
+
+fn json_f32(value: &JsonValue, key: &str, scope: &str) -> Result<f32, String> {
+    value
+        .get(key)
+        .and_then(|value| value.as_f64())
+        .map(|number| number as f32)
+        .ok_or_else(|| format!("backend-config {scope}.{key} 必须是数"))
+}
+
+fn json_f64(value: &JsonValue, key: &str, scope: &str) -> Result<f64, String> {
+    value
+        .get(key)
+        .and_then(|value| value.as_f64())
+        .ok_or_else(|| format!("backend-config {scope}.{key} 必须是数"))
+}
+
+fn json_bool(value: &JsonValue, key: &str, scope: &str) -> Result<bool, String> {
+    value
+        .get(key)
+        .and_then(|value| value.as_bool())
+        .ok_or_else(|| format!("backend-config {scope}.{key} 必须是布尔"))
+}
+
+fn json_usize_array(value: &JsonValue, key: &str, scope: &str) -> Result<Vec<usize>, String> {
+    let items = value
+        .get(key)
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| format!("backend-config {scope}.{key} 必须是数组"))?;
+    let mut out = Vec::with_capacity(items.len());
+    for (position, item) in items.iter().enumerate() {
+        out.push(
+            item.as_u64()
+                .ok_or_else(|| format!("backend-config {scope}.{key}[{position}] 必须是整数"))?
+                as usize,
+        );
+    }
+    Ok(out)
+}
+
+/// [[a, b], ...] 对数组。
+fn json_usize_pairs(
+    value: &JsonValue,
+    key: &str,
+    scope: &str,
+) -> Result<Vec<(usize, usize)>, String> {
+    let items = value
+        .get(key)
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| format!("backend-config {scope}.{key} 必须是数组"))?;
+    let mut out = Vec::with_capacity(items.len());
+    for (position, item) in items.iter().enumerate() {
+        let pair = item
+            .as_array()
+            .ok_or_else(|| format!("backend-config {scope}.{key}[{position}] 必须是 [a, b]"))?;
+        if pair.len() != 2 {
+            return Err(format!("backend-config {scope}.{key}[{position}] 须恰两项"));
+        }
+        let a = pair[0]
+            .as_u64()
+            .ok_or_else(|| format!("backend-config {scope}.{key}[{position}][0] 必须是整数"))?
+            as usize;
+        let b = pair[1]
+            .as_u64()
+            .ok_or_else(|| format!("backend-config {scope}.{key}[{position}][1] 必须是整数"))?
+            as usize;
+        out.push((a, b));
+    }
+    Ok(out)
+}
+
+fn json_latent_stats(value: &JsonValue, scope: &str) -> Result<LatentStats, String> {
+    let latent = json_object(value, "latent")?;
+    let mean = json_usize_array_f32(latent, "mean", scope)?;
+    let std = json_usize_array_f32(latent, "std", scope)?;
+    LatentStats::new(mean, std).map_err(|error| format!("{scope} latent 统计非法：{error}"))
+}
+
+fn json_usize_array_f32(value: &JsonValue, key: &str, scope: &str) -> Result<Vec<f32>, String> {
+    let items = value
+        .get(key)
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| format!("backend-config {scope}.{key} 必须是数组"))?;
+    let mut out = Vec::with_capacity(items.len());
+    for (position, item) in items.iter().enumerate() {
+        out.push(
+            item.as_f64()
+                .ok_or_else(|| format!("backend-config {scope}.{key}[{position}] 必须是数"))?
+                as f32,
+        );
+    }
+    Ok(out)
+}
+
+/// DiT 权重装载：结构从文件头推导（不猜）；`weight.*` 张量解码为 f32
+/// 并剥前缀（多余键忽略）。
+fn load_dit_weights(
+    path: &Path,
+) -> Result<(ModelSpec, std::collections::HashMap<String, Vec<f32>>), String> {
+    let index = Index::open(path).map_err(|error| format!("打开 DiT 权重失败：{error}"))?;
+    let spec =
+        ModelSpec::from_header(&index).map_err(|error| format!("DiT 规格推导失败：{error}"))?;
+    let mut tensors = std::collections::HashMap::new();
+    for info in index.tensors() {
+        if !info.name.starts_with("weight.") {
+            continue;
+        }
+        let name = info.name.strip_prefix("weight.").unwrap().to_owned();
+        let values = decode_tensor(&index, &info, path)?;
+        tensors.insert(name, values);
+    }
+    Ok((spec, tensors))
+}
+
+fn decode_tensor(
+    index: &Index,
+    info: &v100h3rt::weights::header::TensorInfo,
+    path: &Path,
+) -> Result<Vec<f32>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    use v100h3rt::weights::header::DType;
+    let mut file = std::fs::File::open(index.path())
+        .map_err(|error| format!("打开 {} 失败：{error}", path.display()))?;
+    file.seek(SeekFrom::Start(index.file_offset(info) as u64))
+        .map_err(|error| format!("定位 {} 失败：{error}", info.name))?;
+    let mut bytes = vec![0u8; info.byte_count()];
+    file.read_exact(&mut bytes)
+        .map_err(|error| format!("读取 {} 失败：{error}", info.name))?;
+    let mut values = Vec::with_capacity(info.element_count());
+    match info.dtype {
+        DType::F32 => {
+            for chunk in bytes.chunks_exact(4) {
+                values.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+            }
+        }
+        DType::BF16 => {
+            for chunk in bytes.chunks_exact(2) {
+                let bits = u16::from_le_bytes(chunk.try_into().unwrap());
+                values.push(f32::from_bits((bits as u32) << 16));
+            }
+        }
+        DType::F16 => {
+            for chunk in bytes.chunks_exact(2) {
+                let bits = u16::from_le_bytes(chunk.try_into().unwrap());
+                values.push(v100h3rt::text::weights::f16_to_f32(bits));
+            }
+        }
+        other => {
+            return Err(format!(
+                "{} 精度 {:?} 不支持（主机参考仅 F32/FP16/BF16）",
+                info.name, other
+            ));
+        }
+    }
+    Ok(values)
+}
+
+/// `sm70` 生产 generate 后端构造：DiT/VAE 由 `build_gpu_executor` 按
+/// 权重头与 h3 登记结构装载；文本提示词后端沿用 `--backend-config` 的
+/// 显式结构（纯文本 Qwen/词嵌入，键名按 catalog 11 号 schema，不猜）。
+///
+/// 错误条件：缺 `--backend-config`；配置/权重不可读；Qwen hidden 与
+/// DiT text_dim 不符；GPU 执行器构造失败（带底层原因）。
+#[cfg(feature = "sm70")]
+fn build_gpu_generate_executor(
+    request: &GenerateRequest,
+    options: &GenerateOptions,
+) -> Result<Executor, String> {
+    let Some(config_path) = &options.backend_config else {
+        return Err(
+            "sm70 GPU 生成需要 --backend-config：文本提示词链路的 Qwen/词嵌入结构须显式声明（不猜）"
+                .to_owned(),
+        );
+    };
+    let visible = std::env::var("CUDA_VISIBLE_DEVICES")
+        .map_err(|_| "TP4 需要调用方显式设置 CUDA_VISIBLE_DEVICES 为四张互联的卡".to_owned())?;
+    let cards: Vec<_> = visible.split(',').map(str::trim).collect();
+    if cards.len() != 4 || cards.iter().any(|v| v.is_empty() || *v == "-1") {
+        return Err("TP4 需要 CUDA_VISIBLE_DEVICES 恰好列出四张可见卡".to_owned());
+    }
+    eprintln!("TP4 逻辑 rank 0..3 按 CUDA_VISIBLE_DEVICES={visible} 排列，实际设备以 PCI 地址为准");
+    let catalog_root = PathBuf::from(&options.catalog_root);
+    let prompt_host = load_gpu_prompt_host(&catalog_root, Path::new(config_path), request)?;
+    let tool = match (&options.ffmpeg, &options.ffprobe) {
+        (Some(ffmpeg), Some(ffprobe)) => FfmpegTool::with_paths(ffmpeg.clone(), ffprobe.clone()),
+        (Some(ffmpeg), None) => FfmpegTool::with_paths(ffmpeg.clone(), "ffprobe"),
+        (None, Some(ffprobe)) => FfmpegTool::with_paths("ffmpeg", ffprobe.clone()),
+        (None, None) => FfmpegTool::default_paths(),
+    };
+    let gpu_options = GpuGenerateOptions {
+        catalog_root,
+        lora_catalog: PathBuf::from(
+            options
+                .lora_catalog
+                .as_deref()
+                .unwrap_or("catalog/v100.json"),
+        ),
+        tool,
+        prompt_host,
+        vae_device_id: 0,
+        // 720p 网格下 288 px tile 只需 15 块（256 需 24 块），重复 token
+        // 投影减少约 21%；与 256 对照 PSNR 39.75 dB，384 仅 29.15 dB。
+        video_tile_size: 288,
+        video_tile_overlap_min: 32,
+        audio_segment_frames: 32,
+        user_budget_bytes: options.budget,
+        save_latent: options.save_latent.as_ref().map(PathBuf::from),
+        save_wav: options.save_wav,
+        video_only: options.video_only.then_some(options.overwrite),
+        async_mux: (!options.video_only).then_some(AsyncMuxOptions {
+            video_capacity: 64,
+            pcm_capacity: 16,
+            overwrite: options.overwrite,
+        }),
+    };
+    let executor = build_gpu_executor(request.clone(), gpu_options)
+        .map_err(|error| format!("GPU 生成执行器构造失败：{error}"))?;
+    attach_windows(executor, request, options)
+}
+
+/// 读取 `--backend-config` 的 `text` 段并构造 TP4 纯文本提示词链路。
+#[cfg(feature = "sm70")]
+fn load_gpu_prompt_host(
+    catalog_root: &Path,
+    config_path: &Path,
+    request: &GenerateRequest,
+) -> Result<PromptHost, String> {
+    let config_text = std::fs::read_to_string(config_path)
+        .map_err(|error| format!("backend-config 不可读：{error}"))?;
+    let root = v100h3rt::json::parse(&config_text)
+        .map_err(|error| format!("backend-config JSON 解析失败：{error}"))?;
+    let dit_path = catalog_root.join(&request.models.dit);
+    let index = Index::open(&dit_path).map_err(|error| format!("打开 DiT 权重失败：{error}"))?;
+    let spec =
+        ModelSpec::from_header(&index).map_err(|error| format!("DiT 规格推导失败：{error}"))?;
+    drop(index);
+
+    let text_cfg = json_object(&root, "text")?;
+    let text_weights = catalog_root.join(json_str(text_cfg, "weights")?);
+    let source = match json_str(text_cfg, "dtype")?.as_str() {
+        "bf16" => WeightSource::Bf16(text_weights.clone()),
+        "fp16" => WeightSource::Fp16(text_weights.clone()),
+        "int4_convrot" => WeightSource::Int4ConvRot(text_weights.clone()),
+        other => {
+            return Err(format!(
+                "text.dtype 须为 bf16/fp16/int4_convrot（实际 {other:?}；其他源格式须先经登记加载路径）"
+            ));
+        }
+    };
+    let qwen_cfg = json_object(text_cfg, "qwen")?;
+    let qwen_config = QwenConfig {
+        vocab: json_usize(qwen_cfg, "vocab", "qwen")?,
+        layers: json_usize(qwen_cfg, "layers", "qwen")?,
+        hidden: json_usize(qwen_cfg, "hidden", "qwen")?,
+        q_heads: json_usize(qwen_cfg, "q_heads", "qwen")?,
+        kv_heads: json_usize(qwen_cfg, "kv_heads", "qwen")?,
+        head_dim: json_usize(qwen_cfg, "head_dim", "qwen")?,
+        ffn: json_usize(qwen_cfg, "ffn", "qwen")?,
+        rope_freqs: json_usize(qwen_cfg, "rope_freqs", "qwen")?,
+        rope_base: json_f64(qwen_cfg, "rope_base", "qwen")?,
+        rms_eps: json_f32(qwen_cfg, "rms_eps", "qwen")?,
+    };
+    if qwen_config.hidden != spec.text_dim {
+        return Err(format!(
+            "Qwen hidden {} 与 DiT text_dim {} 不符（backend-config 与模型不一致）",
+            qwen_config.hidden, spec.text_dim
+        ));
+    }
+    PromptHost::text_gpu(qwen_config, source)
+        .map_err(|error| format!("GPU 文本后端构造失败：{error}"))
+}
+
+/// `--host-reference` 后端构造：DiT 从文件头推导结构；Qwen/视觉塔/词嵌入/
+/// VAE 的结构全部来自 `--backend-config`（拒绝猜测 checkpoint 键与数值）。
+///
+/// 错误条件：config 缺失/字段不符；权重文件不可读/形状不符（带路径诊断）；
+/// Qwen hidden 与 DiT text_dim 不符。
+fn build_host_executor(
+    request: &GenerateRequest,
+    options: &GenerateOptions,
+) -> Result<Executor, String> {
+    let Some(config_path) = &options.backend_config else {
+        return Err(
+            "--host-reference 需要 --backend-config：Qwen/视觉塔/VAE 结构显式声明（不猜）"
+                .to_owned(),
+        );
+    };
+    let config_text = std::fs::read_to_string(config_path)
+        .map_err(|error| format!("backend-config 不可读：{error}"))?;
+    let root = v100h3rt::json::parse(&config_text)
+        .map_err(|error| format!("backend-config JSON 解析失败：{error}"))?;
+    let catalog_root = Path::new(&options.catalog_root);
+
+    // DiT（结构从文件头推导）。
+    let dit_path = catalog_root.join(&request.models.dit);
+    let (spec, tensors) = load_dit_weights(&dit_path)?;
+
+    // 文本链路（Qwen / 视觉塔 / 词嵌入；键名按 catalog 11 号 schema）。
+    let text_cfg = json_object(&root, "text")?;
+    let text_weights = catalog_root.join(json_str(text_cfg, "weights")?);
+    let source = match json_str(text_cfg, "dtype")?.as_str() {
+        "bf16" => WeightSource::Bf16(text_weights.clone()),
+        "fp16" => WeightSource::Fp16(text_weights.clone()),
+        other => {
+            return Err(format!(
+                "text.dtype 须为 bf16/fp16（实际 {other:?}；INT4 ConvRot 未接通）"
+            ));
+        }
+    };
+    let qwen_cfg = json_object(text_cfg, "qwen")?;
+    let qwen_config = QwenConfig {
+        vocab: json_usize(qwen_cfg, "vocab", "qwen")?,
+        layers: json_usize(qwen_cfg, "layers", "qwen")?,
+        hidden: json_usize(qwen_cfg, "hidden", "qwen")?,
+        q_heads: json_usize(qwen_cfg, "q_heads", "qwen")?,
+        kv_heads: json_usize(qwen_cfg, "kv_heads", "qwen")?,
+        head_dim: json_usize(qwen_cfg, "head_dim", "qwen")?,
+        ffn: json_usize(qwen_cfg, "ffn", "qwen")?,
+        rope_freqs: json_usize(qwen_cfg, "rope_freqs", "qwen")?,
+        rope_base: json_f64(qwen_cfg, "rope_base", "qwen")?,
+        rms_eps: json_f32(qwen_cfg, "rms_eps", "qwen")?,
+    };
+    let qwen_weights = load_qwen(&text_weights, source.clone(), &qwen_config)
+        .map_err(|error| format!("Qwen 权重装载失败：{error}"))?;
+    let vision_cfg = json_object(text_cfg, "vision")?;
+    let deepstack_layers = match vision_cfg.get("deepstack_layers") {
+        None | Some(JsonValue::Null) => None,
+        Some(_) => {
+            let layers = json_usize_array(vision_cfg, "deepstack_layers", "vision")?;
+            if layers.len() != 3 {
+                return Err("vision.deepstack_layers 须恰 3 项（或 null）".to_owned());
+            }
+            Some([layers[0], layers[1], layers[2]])
+        }
+    };
+    let vision_config = VisionConfig {
+        hidden: json_usize(vision_cfg, "hidden", "vision")?,
+        out_dim: json_usize(vision_cfg, "out_dim", "vision")?,
+        layers: json_usize(vision_cfg, "layers", "vision")?,
+        heads: json_usize(vision_cfg, "heads", "vision")?,
+        head_dim: json_usize(vision_cfg, "head_dim", "vision")?,
+        ffn: json_usize(vision_cfg, "ffn", "vision")?,
+        pos_grid: json_usize(vision_cfg, "pos_grid", "vision")?,
+        ln_eps: json_f32(vision_cfg, "ln_eps", "vision")?,
+        gelu_tanh: json_bool(vision_cfg, "gelu_tanh", "vision")?,
+        rotary_theta: json_f32(vision_cfg, "rotary_theta", "vision")?,
+        deepstack_layers,
+    };
+    let vision_weights = load_vision(&text_weights, source.clone(), &vision_config)
+        .map_err(|error| format!("视觉塔权重装载失败：{error}"))?;
+    let embeds = load_embeddings(&text_weights, source, qwen_config.vocab, qwen_config.hidden)
+        .map_err(|error| format!("词嵌入装载失败：{error}"))?;
+    if qwen_config.hidden != spec.text_dim {
+        return Err(format!(
+            "Qwen hidden {} 与 DiT text_dim {} 不符（backend-config 与模型不一致）",
+            qwen_config.hidden, spec.text_dim
+        ));
+    }
+    let prompt_host = PromptHost::new(
+        LabelSpec::default(),
+        Tokenizer::h3().map_err(|error| format!("tokenizer 构造失败：{error}"))?,
+        Vision::new(vision_config, vision_weights)
+            .map_err(|error| format!("视觉塔构造失败：{error}"))?,
+        Qwen::new(qwen_config, qwen_weights).map_err(|error| format!("Qwen 构造失败：{error}"))?,
+        embeds,
+    );
+
+    // 视频 VAE（编/解码器共用一个权重文件与 latent 统计）。
+    let video_cfg = json_object(&root, "video_vae")?;
+    let video_weights = catalog_root.join(json_str(video_cfg, "weights")?);
+    let video_index =
+        Index::open(&video_weights).map_err(|error| format!("视频 VAE 权重打开失败：{error}"))?;
+    let encoder_cfg = json_object(video_cfg, "encoder")?;
+    let levels = {
+        let items = encoder_cfg
+            .get("levels")
+            .and_then(|value| value.as_array())
+            .ok_or_else(|| "video_vae.encoder.levels 必须是数组".to_owned())?;
+        items
+            .iter()
+            .map(|level| {
+                let blocks = level
+                    .get("blocks")
+                    .and_then(|value| value.as_array())
+                    .ok_or_else(|| "video_vae.encoder.levels[].blocks 必须是数组".to_owned())?;
+                let blocks = blocks
+                    .iter()
+                    .map(|block| {
+                        let pair = block
+                            .as_array()
+                            .ok_or_else(|| "blocks 项须为 [in, out]".to_owned())?;
+                        if pair.len() != 2 {
+                            return Err("blocks 项须恰两项".to_owned());
+                        }
+                        let in_channels = pair[0]
+                            .as_u64()
+                            .ok_or_else(|| "blocks 项须为整数".to_owned())?
+                            as usize;
+                        let out_channels = pair[1]
+                            .as_u64()
+                            .ok_or_else(|| "blocks 项须为整数".to_owned())?
+                            as usize;
+                        Ok((in_channels, out_channels))
+                    })
+                    .collect::<Result<Vec<(usize, usize)>, String>>()?;
+                let downsample = level
+                    .get("downsample")
+                    .and_then(|value| value.as_bool())
+                    .ok_or_else(|| "video_vae.encoder.levels[].downsample 必须是布尔".to_owned())?;
+                Ok(EncoderLevel { blocks, downsample })
+            })
+            .collect::<Result<Vec<EncoderLevel>, String>>()?
+    };
+    let video_encoder_config = VideoEncoderConfig {
+        in_channels: json_usize(encoder_cfg, "in_channels", "video_vae.encoder")?,
+        levels,
+        out_features: json_usize(encoder_cfg, "out_features", "video_vae.encoder")?,
+        dist_channels: json_usize(encoder_cfg, "dist_channels", "video_vae.encoder")?,
+        latent_channels: json_usize(encoder_cfg, "latent_channels", "video_vae.encoder")?,
+        temporal_strides: json_usize_array(encoder_cfg, "temporal_strides", "video_vae.encoder")?,
+        group_norm_groups: json_usize(encoder_cfg, "group_norm_groups", "video_vae.encoder")?,
+        norm_epsilon: json_f32(encoder_cfg, "norm_epsilon", "video_vae.encoder")?,
+    };
+    let video_encoder_weights =
+        VideoEncoderWeights::from_index(&video_index, &video_encoder_config)
+            .map_err(|error| format!("视频 VAE 编码器权重装载失败：{error}"))?;
+    let video_stats = json_latent_stats(video_cfg, "video_vae")?;
+    let video_encoder = VideoEncoder::new(video_encoder_config, video_encoder_weights, video_stats)
+        .map_err(|error| format!("视频 VAE 编码器构造失败：{error}"))?;
+    let decoder_cfg = json_object(video_cfg, "decoder")?;
+    let video_decoder_config = VideoDecoderConfig {
+        latent_channels: json_usize(decoder_cfg, "latent_channels", "video_vae.decoder")?,
+        dim: json_usize(decoder_cfg, "dim", "video_vae.decoder")?,
+        layers: json_usize(decoder_cfg, "layers", "video_vae.decoder")?,
+        heads: json_usize(decoder_cfg, "heads", "video_vae.decoder")?,
+        head_dim: json_usize(decoder_cfg, "head_dim", "video_vae.decoder")?,
+        registers: json_usize(decoder_cfg, "registers", "video_vae.decoder")?,
+        rope_frequencies: json_usize(decoder_cfg, "rope_frequencies", "video_vae.decoder")?,
+        rope_base: json_f32(decoder_cfg, "rope_base", "video_vae.decoder")?,
+        patch: json_usize(decoder_cfg, "patch", "video_vae.decoder")?,
+        patch_frames: json_usize(decoder_cfg, "patch_frames", "video_vae.decoder")?,
+        norm_epsilon: json_f32(decoder_cfg, "norm_epsilon", "video_vae.decoder")?,
+    };
+    let video_decoder_weights =
+        VideoDecoderWeights::from_index(&video_index, &video_decoder_config)
+            .map_err(|error| format!("视频 VAE 解码器权重装载失败：{error}"))?;
+    let video_decoder_stats = json_latent_stats(video_cfg, "video_vae")?;
+    let video_decoder = VideoDecoder::new(
+        video_decoder_config,
+        video_decoder_weights,
+        video_decoder_stats,
+        json_usize(video_cfg, "tile", "video_vae")?,
+        json_usize(video_cfg, "overlap", "video_vae")?,
+    )
+    .map_err(|error| format!("视频 VAE 解码器构造失败：{error}"))?;
+
+    // 音频 VAE。
+    let audio_cfg = json_object(&root, "audio_vae")?;
+    let audio_weights = catalog_root.join(json_str(audio_cfg, "weights")?);
+    let audio_index =
+        Index::open(&audio_weights).map_err(|error| format!("音频 VAE 权重打开失败：{error}"))?;
+    let audio_encoder_cfg = json_object(audio_cfg, "encoder")?;
+    let audio_encoder_config = AudioEncoderConfig {
+        in_features: json_usize(audio_encoder_cfg, "in_features", "audio_vae.encoder")?,
+        strides: json_usize_array(audio_encoder_cfg, "strides", "audio_vae.encoder")?,
+        head_features: json_usize(audio_encoder_cfg, "head_features", "audio_vae.encoder")?,
+        heads: json_usize(audio_encoder_cfg, "heads", "audio_vae.encoder")?,
+        latent_channels: json_usize(audio_encoder_cfg, "latent_channels", "audio_vae.encoder")?,
+        mlp_ratio: json_usize(audio_encoder_cfg, "mlp_ratio", "audio_vae.encoder")?,
+        residual_kernel: json_usize(audio_encoder_cfg, "residual_kernel", "audio_vae.encoder")?,
+        input_kernel: json_usize(audio_encoder_cfg, "input_kernel", "audio_vae.encoder")?,
+        post_kernel: json_usize(audio_encoder_cfg, "post_kernel", "audio_vae.encoder")?,
+        norm_epsilon: json_f32(audio_encoder_cfg, "norm_epsilon", "audio_vae.encoder")?,
+    };
+    let audio_encoder_weights =
+        AudioEncoderWeights::from_index(&audio_index, &audio_encoder_config)
+            .map_err(|error| format!("音频 VAE 编码器权重装载失败：{error}"))?;
+    let audio_encoder_stats = json_latent_stats(audio_cfg, "audio_vae")?;
+    let audio_encoder = AudioEncoder::new(
+        audio_encoder_config,
+        audio_encoder_weights,
+        audio_encoder_stats,
+    )
+    .map_err(|error| format!("音频 VAE 编码器构造失败：{error}"))?;
+    let audio_decoder_cfg = json_object(audio_cfg, "decoder")?;
+    let audio_decoder_config = AudioDecoderConfig {
+        latent_channels: json_usize(audio_decoder_cfg, "latent_channels", "audio_vae.decoder")?,
+        latent_features: json_usize(audio_decoder_cfg, "latent_features", "audio_vae.decoder")?,
+        initial_channels: json_usize(audio_decoder_cfg, "initial_channels", "audio_vae.decoder")?,
+        upsamples: json_usize_pairs(audio_decoder_cfg, "upsamples", "audio_vae.decoder")?,
+        resblock_kernels: {
+            let kernels =
+                json_usize_array(audio_decoder_cfg, "resblock_kernels", "audio_vae.decoder")?;
+            if kernels.len() != 3 {
+                return Err("audio_vae.decoder.resblock_kernels 须恰 3 项".to_owned());
+            }
+            [kernels[0], kernels[1], kernels[2]]
+        },
+        resblock_dilations: {
+            let dilations =
+                json_usize_array(audio_decoder_cfg, "resblock_dilations", "audio_vae.decoder")?;
+            if dilations.len() != 3 {
+                return Err("audio_vae.decoder.resblock_dilations 须恰 3 项".to_owned());
+            }
+            [dilations[0], dilations[1], dilations[2]]
+        },
+        pre_kernel: json_usize(audio_decoder_cfg, "pre_kernel", "audio_vae.decoder")?,
+        post_kernel: json_usize(audio_decoder_cfg, "post_kernel", "audio_vae.decoder")?,
+    };
+    let audio_decoder_weights =
+        AudioDecoderWeights::from_index(&audio_index, &audio_decoder_config)
+            .map_err(|error| format!("音频 VAE 解码器权重装载失败：{error}"))?;
+    let audio_decoder_stats = json_latent_stats(audio_cfg, "audio_vae")?;
+    let audio_decoder = AudioDecoder::new(
+        audio_decoder_config,
+        audio_decoder_weights,
+        audio_decoder_stats,
+    )
+    .map_err(|error| format!("音频 VAE 解码器构造失败：{error}"))?;
+    let audio_samples_per_latent = json_usize(&root, "audio_samples_per_latent", "根")?;
+
+    // FFmpeg 工具链（路径可配；缺失在执行期报「工具缺失」）。
+    let tool = match (&options.ffmpeg, &options.ffprobe) {
+        (Some(ffmpeg), Some(ffprobe)) => FfmpegTool::with_paths(ffmpeg.clone(), ffprobe.clone()),
+        (Some(ffmpeg), None) => FfmpegTool::with_paths(ffmpeg.clone(), "ffprobe"),
+        (None, Some(ffprobe)) => FfmpegTool::with_paths("ffmpeg", ffprobe.clone()),
+        (None, None) => FfmpegTool::default_paths(),
+    };
+
+    let config = ExecutorConfig {
+        catalog_root: catalog_root.to_path_buf(),
+        lora_catalog: std::path::PathBuf::from(
+            options
+                .lora_catalog
+                .as_deref()
+                .unwrap_or("catalog/v100.json"),
+        ),
+        tool,
+        prompt_host,
+        video_encoder: Some(video_encoder),
+        audio_encoder: Some(audio_encoder),
+        video_decoder,
+        audio_decoder: Some(audio_decoder),
+        audio_samples_per_latent,
+        sampler: Box::new(
+            HostReferenceSampler::new(spec, tensors)
+                .map_err(|error| format!("主机参考采样器构造失败：{error}"))?,
+        ),
+        hooks: Box::new(v100h3rt::pipeline::execute::MissHooks::default()),
+        user_budget_bytes: options.budget,
+        // 主机侧不分片估算； 换分片方案实值。
+        resident: Budget {
+            resident: 0,
+            resident_main: 0,
+            resident_replicated: 0,
+            resident_unclassified: 0,
+            phases: Vec::new(),
+            comm: 0,
+            library: 0,
+            reserve: 0,
+            peak: 0,
+            unknown: Vec::new(),
+        },
+        check_model_files: true,
+        save_latent: options.save_latent.as_ref().map(std::path::PathBuf::from),
+        save_wav: options.save_wav,
+        mux_video_capacity: 64,
+        mux_pcm_capacity: 16,
+    };
+    let executor = Executor::new(request.clone(), config)
+        .map_err(|error| format!("执行器构造失败：{error}"))?;
+    attach_windows(executor, request, options)
+}
+
+fn attach_windows(
+    executor: Executor,
+    request: &GenerateRequest,
+    options: &GenerateOptions,
+) -> Result<Executor, String> {
+    // 分窗：仅 --window 显式开启；规划校验失败带诊断（k 规则/对齐/三窗交叠）。
+    let executor = match options.window {
+        Some((max_t, overlap)) => {
+            let plan = WindowPlan::build(
+                request.grid,
+                request.height / 16,
+                request.width / 16,
+                max_t,
+                overlap,
+            )
+            .map_err(|error| format!("分窗规划失败：{error}"))?;
+            println!(
+                "分窗：{} 窗，每窗 ≤{max_t} latent 帧，重叠 {} latent 帧",
+                plan.window_count(),
+                plan.overlap()
+            );
+            executor
+                .with_windowing(plan)
+                .map_err(|error| format!("分窗接入失败：{error}"))?
+        }
+        None => executor,
+    };
+    Ok(executor)
+}

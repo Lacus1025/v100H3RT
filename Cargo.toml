@@ -1,0 +1,43 @@
+[package]
+name = "v100h3rt"
+version = "0.0.1"
+edition = "2024"
+publish = false
+autobenches = false
+
+# 默认构建仅包含主机侧实现；sm70 启用目标硬件上的 CUDA 后端。
+[features]
+default = []
+sm70 = []
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[[bench]]
+name = "step"
+harness = false
+
+[[bench]]
+name = "sampling"
+harness = false
+
+[[bench]]
+name = "attention"
+harness = false
+
+[[bench]]
+name = "window"
+harness = false
+
+[[bench]]
+name = "sparse"
+harness = false
+
+[[bench]]
+name = "lora"
+harness = false
+
+[[example]]
+name = "redecode_audio"
+required-features = ["sm70"]

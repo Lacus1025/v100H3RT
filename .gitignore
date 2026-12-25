@@ -1,0 +1,6 @@
+/target/
+/output/
+/.wt/
+/.vscode/
+.DS_Store
+*.h3p
