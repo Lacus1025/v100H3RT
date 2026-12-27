@@ -2,6 +2,8 @@
 //!
 //! 子模块
 //! - [`prompt`]：提示词链路主机参考（BPE → 展示 → 视觉塔 → MRoPE → Qwen）；
+//! - [`prompt_store`]：提示词编码结果的 safetensors 保存/读取
+//!   （v100h3rt-prompt-v1）；
 //! - [`execute`]：生成执行器（状态机）、请求解析、可复现噪声、采样器与缓存钩子。
 //! - [`window`]：长视频分窗规划与融合层
 //!   融合权重、语义边界、连续性与声画同步报告；默认关闭，主机侧）。
@@ -14,6 +16,7 @@ pub mod execute;
 #[cfg(feature = "sm70")]
 pub mod gpu;
 pub mod prompt;
+pub mod prompt_store;
 pub mod window;
 
 /// 唯一底模家族；纯文本生成即不带 references 的 Ref2VA 请求（T2VA 模式）。

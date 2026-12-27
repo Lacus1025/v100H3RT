@@ -1,6 +1,8 @@
 //! CLI 接口契约（不访问 GPU、不依赖真实权重）：可直接运行 `--help`、`--version`，
 //! 便捷参数缺项/冲突在读取权重前给出明确错误；JSON 请求接口保持兼容。
 
+mod common;
+
 use std::process::Command;
 
 struct TempDir(std::path::PathBuf);
@@ -309,4 +311,449 @@ fn video_only_does_not_require_audio_vae() {
     assert!(plan.contains(&format!("输出：{}", output.display())));
     args.push("--save-wav");
     assert!(run_cli(&args).2.contains("不能与 --save-wav 同用"));
+}
+
+// ---------------- encode-prompt ----------------
+
+#[test]
+fn encode_prompt_is_documented_in_help() {
+    let (code, _stdout, help) = run_cli(&["--help"]);
+    assert_eq!(code, 0);
+    assert!(
+        help.contains("encode-prompt"),
+        "help 缺 encode-prompt: {help}"
+    );
+    let (code, _stdout, _stderr) = run_cli(&["encode-prompt", "--help"]);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn encode_prompt_requires_backend_config_and_output() {
+    let dir = TempDir::new("encode-missing");
+    touch_model_tree(&dir.0);
+    let output = dir.0.join("prompt.safetensors");
+    let (code, _stdout, stderr) = run_cli(&[
+        "encode-prompt",
+        "--model-dir",
+        "/does/not/exist",
+        "--prompt",
+        "测试",
+    ]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("缺少 --output"), "实际 stderr: {stderr}");
+
+    let (code, _stdout, stderr) = run_cli(&[
+        "encode-prompt",
+        "--model-dir",
+        "/does/not/exist",
+        "--prompt",
+        "测试",
+        "--output",
+        output.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("缺少 --backend-config"),
+        "实际 stderr: {stderr}"
+    );
+
+    let (code, _stdout, stderr) = run_cli(&[
+        "encode-prompt",
+        "--prompt",
+        "测试",
+        "--output",
+        output.to_str().unwrap(),
+        "--backend-config",
+        "/does/not/exist.json",
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("缺少 --catalog-root"),
+        "实际 stderr: {stderr}"
+    );
+}
+
+#[test]
+fn encode_prompt_request_and_direct_mutually_exclusive() {
+    let (code, _stdout, stderr) = run_cli(&[
+        "encode-prompt",
+        "--request",
+        "examples/reference.json",
+        "--catalog-root",
+        ".",
+        "--prompt",
+        "测试",
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.contains("--request 不能与命令行生成参数混用"),
+        "实际 stderr: {stderr}"
+    );
+}
+
+#[test]
+fn encode_prompt_unknown_flag_rejected() {
+    let (code, _stdout, stderr) = run_cli(&[
+        "encode-prompt",
+        "--model-dir",
+        ".",
+        "--prompt",
+        "测试",
+        "--output",
+        "out.safetensors",
+        "--seed",
+        "1",
+    ]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("未知参数"), "实际 stderr: {stderr}");
+
+    let (code, _stdout, stderr) = run_cli(&[
+        "encode-prompt",
+        "--model-dir",
+        ".",
+        "--prompt",
+        "测试",
+        "--output",
+        "out.safetensors",
+        "--lora",
+        "x",
+    ]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("未知参数"), "实际 stderr: {stderr}");
+}
+
+#[cfg(not(feature = "sm70"))]
+#[test]
+fn encode_prompt_default_build_requires_host_reference() {
+    let dir = TempDir::new("encode-gate");
+    touch_model_tree(&dir.0);
+    let cfg = dir.0.join("backend.json");
+    std::fs::write(&cfg, []).unwrap();
+    let output = dir.0.join("prompt.safetensors");
+    let (code, stdout, stderr) = run_cli(&[
+        "encode-prompt",
+        "--model-dir",
+        dir.0.to_str().unwrap(),
+        "--prompt",
+        "测试",
+        "--output",
+        output.to_str().unwrap(),
+        "--backend-config",
+        cfg.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 2, "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("sm70"), "stdout={stdout}");
+    assert!(!output.exists(), "门控退出前不应产生输出");
+}
+
+#[test]
+fn encode_prompt_host_reference_fails_fast_on_bad_backend_config() {
+    let dir = TempDir::new("encode-cfg");
+    touch_model_tree(&dir.0);
+    let output = dir.0.join("prompt.safetensors");
+    let (code, _stdout, stderr) = run_cli(&[
+        "encode-prompt",
+        "--model-dir",
+        dir.0.to_str().unwrap(),
+        "--prompt",
+        "测试",
+        "--output",
+        output.to_str().unwrap(),
+        "--backend-config",
+        "/does/not/exist.json",
+        "--host-reference",
+    ]);
+    assert_eq!(code, 1, "stderr={stderr}");
+    assert!(stderr.contains("backend-config 不可读"), "stderr={stderr}");
+}
+
+#[test]
+fn encode_prompt_host_reference_rejects_unreadable_dit_header() {
+    let dir = TempDir::new("encode-dit");
+    touch_model_tree(&dir.0);
+    let cfg = dir.0.join("backend.json");
+    std::fs::write(
+        &cfg,
+        r#"{
+          "text": {
+            "weights": "text_encoders/qwen3vl_32b_minimax_h3_int4_convrot.safetensors",
+            "dtype": "bf16",
+            "qwen": {
+              "vocab": 16, "layers": 1, "hidden": 8,
+              "q_heads": 1, "kv_heads": 1, "head_dim": 8, "ffn": 16,
+              "rope_freqs": 1, "rope_base": 10000, "rms_eps": 1e-06
+            },
+            "vision": {
+              "hidden": 8, "out_dim": 8, "layers": 1,
+              "heads": 1, "head_dim": 8, "ffn": 16,
+              "pos_grid": 2, "ln_eps": 1e-06,
+              "gelu_tanh": true, "rotary_theta": 10000
+            }
+          }
+        }"#,
+    )
+    .unwrap();
+    let output = dir.0.join("prompt.safetensors");
+    let (code, _stdout, stderr) = run_cli(&[
+        "encode-prompt",
+        "--model-dir",
+        dir.0.to_str().unwrap(),
+        "--prompt",
+        "测试",
+        "--output",
+        output.to_str().unwrap(),
+        "--backend-config",
+        cfg.to_str().unwrap(),
+        "--host-reference",
+    ]);
+    // DiT 头部是空文件 → 打开头部失败，错误须带 DiT 路径。
+    assert_eq!(code, 1, "stderr={stderr}");
+    assert!(
+        stderr.contains("minimax_h3_ref2va_pruned_bf16.safetensors"),
+        "stderr={stderr}"
+    );
+}
+
+// ---------------- encode-prompt 端到端（host-reference） ----------------
+
+/// 确定性非零值（RMSNorm 除零会产生 NaN）。
+fn e2e_values(n: usize, seed: u64) -> Vec<f32> {
+    (0..n)
+        .map(|i| 0.05 + (((i as u64).wrapping_mul(63_641_362_23) ^ seed) % 97) as f32 * 0.002)
+        .collect()
+}
+
+fn write_e2e_bf16(dir: &std::path::Path, name: &str, tensors: &[(String, Vec<usize>)]) {
+    use common::Tensor;
+    use v100h3rt::text::weights::f32_to_bf16;
+    use v100h3rt::weights::header::DType;
+    let typed: Vec<Tensor> = tensors
+        .iter()
+        .map(|(key, shape)| (key.clone(), DType::BF16, shape.clone()))
+        .collect();
+    let (header, _) = common::emit_header(&typed);
+    let mut data = Vec::new();
+    for (index, (_key, shape)) in tensors.iter().enumerate() {
+        let n: usize = shape.iter().product();
+        for &value in e2e_values(n, index as u64 + 1).iter() {
+            data.extend_from_slice(&f32_to_bf16(value).to_le_bytes());
+        }
+    }
+    common::write_short(dir, name, &header, &data);
+}
+
+/// 完整 host-reference 编码：DiT 仅头部（数据区全零，任何张量数据读取都
+/// 是零）+ 空 VAE 文件（打开头部即失败）。测试通过即证明 encode-prompt
+/// 不加载 DiT/VAE 权重、不进入采样，只保存提示词文件且不生成视频。
+#[test]
+fn encode_prompt_host_reference_end_to_end() {
+    use v100h3rt::pipeline::prompt_store::PromptStore;
+    use v100h3rt::text::Tag;
+    use v100h3rt::text::bpe::Tokenizer;
+
+    let dir = TempDir::new("encode-e2e");
+    let root = &dir.0;
+    for sub in ["diffusion_models", "text_encoders", "vae"] {
+        std::fs::create_dir_all(root.join(sub)).unwrap();
+    }
+    // DiT：规格完整头 + 零数据区（text_dim = 16，见 spec_tensors）。
+    let dit_tensors = common::spec_tensors();
+    let (dit_header, dit_length) = common::emit_header(&dit_tensors);
+    common::write_sparse(
+        root,
+        "diffusion_models/minimax_h3_ref2va_pruned_bf16.safetensors",
+        &dit_header,
+        dit_length,
+    );
+    // 文本编码器：tiny Qwen（hidden 16，两层）+ 视觉塔（out_dim 16）。
+    let vocab = Tokenizer::h3().unwrap().vocab_size();
+    let hidden = 16usize;
+    let ffn = 32usize;
+    let group = 4 * hidden;
+    let mut tensors: Vec<(String, Vec<usize>)> =
+        vec![("model.embed_tokens.weight".to_owned(), vec![vocab, hidden])];
+    for layer in 0..2 {
+        let p = format!("model.layers.{layer}");
+        tensors.extend([
+            (format!("{p}.input_layernorm.weight"), vec![hidden]),
+            (format!("{p}.self_attn.q_proj.weight"), vec![hidden, hidden]),
+            (format!("{p}.self_attn.k_proj.weight"), vec![hidden, hidden]),
+            (format!("{p}.self_attn.v_proj.weight"), vec![hidden, hidden]),
+            (format!("{p}.self_attn.q_norm.weight"), vec![hidden]),
+            (format!("{p}.self_attn.k_norm.weight"), vec![hidden]),
+            (format!("{p}.self_attn.o_proj.weight"), vec![hidden, hidden]),
+            (format!("{p}.post_attention_layernorm.weight"), vec![hidden]),
+            (format!("{p}.mlp.gate_proj.weight"), vec![ffn, hidden]),
+            (format!("{p}.mlp.up_proj.weight"), vec![ffn, hidden]),
+            (format!("{p}.mlp.down_proj.weight"), vec![hidden, ffn]),
+        ]);
+    }
+    let patch_values = v100h3rt::text::display::PATCH_VALUES;
+    tensors.extend([
+        (
+            "visual.patch_embed.proj.weight".to_owned(),
+            vec![hidden, patch_values],
+        ),
+        ("visual.patch_embed.proj.bias".to_owned(), vec![hidden]),
+        ("visual.pos_embed.weight".to_owned(), vec![4, hidden]),
+        ("visual.blocks.0.norm1.weight".to_owned(), vec![hidden]),
+        ("visual.blocks.0.norm1.bias".to_owned(), vec![hidden]),
+        (
+            "visual.blocks.0.attn.qkv.weight".to_owned(),
+            vec![3 * hidden, hidden],
+        ),
+        ("visual.blocks.0.attn.qkv.bias".to_owned(), vec![3 * hidden]),
+        (
+            "visual.blocks.0.attn.proj.weight".to_owned(),
+            vec![hidden, hidden],
+        ),
+        ("visual.blocks.0.attn.proj.bias".to_owned(), vec![hidden]),
+        ("visual.blocks.0.norm2.weight".to_owned(), vec![hidden]),
+        ("visual.blocks.0.norm2.bias".to_owned(), vec![hidden]),
+        (
+            "visual.blocks.0.mlp.linear_fc1.weight".to_owned(),
+            vec![ffn, hidden],
+        ),
+        ("visual.blocks.0.mlp.linear_fc1.bias".to_owned(), vec![ffn]),
+        (
+            "visual.blocks.0.mlp.linear_fc2.weight".to_owned(),
+            vec![hidden, ffn],
+        ),
+        (
+            "visual.blocks.0.mlp.linear_fc2.bias".to_owned(),
+            vec![hidden],
+        ),
+        ("visual.merger.norm.weight".to_owned(), vec![hidden]),
+        ("visual.merger.norm.bias".to_owned(), vec![hidden]),
+        (
+            "visual.merger.linear_fc1.weight".to_owned(),
+            vec![group, group],
+        ),
+        ("visual.merger.linear_fc1.bias".to_owned(), vec![group]),
+        (
+            "visual.merger.linear_fc2.weight".to_owned(),
+            vec![hidden, group],
+        ),
+        ("visual.merger.linear_fc2.bias".to_owned(), vec![hidden]),
+    ]);
+    for level in 0..3 {
+        let p = format!("visual.deepstack_merger_list.{level}");
+        tensors.extend([
+            (format!("{p}.norm.weight"), vec![group]),
+            (format!("{p}.norm.bias"), vec![group]),
+            (format!("{p}.linear_fc1.weight"), vec![group, group]),
+            (format!("{p}.linear_fc1.bias"), vec![group]),
+            (format!("{p}.linear_fc2.weight"), vec![hidden, group]),
+            (format!("{p}.linear_fc2.bias"), vec![hidden]),
+        ]);
+    }
+    write_e2e_bf16(
+        root,
+        "text_encoders/qwen3vl_32b_minimax_h3_int4_convrot.safetensors",
+        &tensors,
+    );
+    // VAE：空文件。若被打开头部即失败——通过即证明未被加载。
+    for vae in [
+        "vae/minimax_h3_video_vae_fp16.safetensors",
+        "vae/minimax_h3_audio_vae_fp32.safetensors",
+    ] {
+        std::fs::write(root.join(vae), []).unwrap();
+    }
+    let cfg = root.join("backend.json");
+    std::fs::write(
+        &cfg,
+        format!(
+            r#"{{
+          "text": {{
+            "weights": "text_encoders/qwen3vl_32b_minimax_h3_int4_convrot.safetensors",
+            "dtype": "bf16",
+            "qwen": {{
+              "vocab": {vocab}, "layers": 2, "hidden": 16,
+              "q_heads": 1, "kv_heads": 1, "head_dim": 16, "ffn": 32,
+              "rope_freqs": 1, "rope_base": 100, "rms_eps": 1e-6
+            }},
+            "vision": {{
+              "hidden": 16, "out_dim": 16, "layers": 1,
+              "heads": 1, "head_dim": 16, "ffn": 32,
+              "pos_grid": 2, "ln_eps": 1e-6,
+              "gelu_tanh": true, "rotary_theta": 10000
+            }}
+          }}
+        }}"#
+        ),
+    )
+    .unwrap();
+    let output = root.join("prompt.safetensors");
+    let (code, stdout, stderr) = run_cli(&[
+        "encode-prompt",
+        "--model-dir",
+        root.to_str().unwrap(),
+        "--prompt",
+        "a cat sits on the windowsill",
+        "--output",
+        output.to_str().unwrap(),
+        "--backend-config",
+        cfg.to_str().unwrap(),
+        "--host-reference",
+    ]);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("tokens="), "stdout={stdout}");
+    assert!(stdout.contains("hidden=16"), "stdout={stdout}");
+    assert!(
+        stdout.contains("输出：") && stdout.contains(&output.display().to_string()),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("耗时："), "stdout={stdout}");
+
+    let store = PromptStore::load(&output, Some(16)).unwrap();
+    assert!(store.token_count > 0);
+    assert_eq!(store.hidden, 16);
+    assert!(store.tags.iter().all(|tag| *tag == Tag::Text));
+    // VAE 空文件未被触碰，也未生成视频。
+    for vae in [
+        "vae/minimax_h3_video_vae_fp16.safetensors",
+        "vae/minimax_h3_audio_vae_fp32.safetensors",
+    ] {
+        assert_eq!(
+            std::fs::metadata(root.join(vae)).unwrap().len(),
+            0,
+            "{vae} 应保持为空（未被加载）"
+        );
+    }
+    for entry in std::fs::read_dir(root).unwrap().flatten() {
+        let name = entry.file_name();
+        assert!(
+            !name.to_string_lossy().ends_with(".mp4"),
+            "不应生成视频：{name:?}"
+        );
+    }
+    // 重跑默认拒绝覆盖；--overwrite 允许。
+    let (code, _stdout, stderr) = run_cli(&[
+        "encode-prompt",
+        "--model-dir",
+        root.to_str().unwrap(),
+        "--prompt",
+        "a cat sits on the windowsill",
+        "--output",
+        output.to_str().unwrap(),
+        "--backend-config",
+        cfg.to_str().unwrap(),
+        "--host-reference",
+    ]);
+    assert_eq!(code, 1, "stderr={stderr}");
+    assert!(stderr.contains("--overwrite"), "stderr={stderr}");
+    let (code, _stdout, stderr) = run_cli(&[
+        "encode-prompt",
+        "--model-dir",
+        root.to_str().unwrap(),
+        "--prompt",
+        "a cat sits on the windowsill",
+        "--output",
+        output.to_str().unwrap(),
+        "--backend-config",
+        cfg.to_str().unwrap(),
+        "--host-reference",
+        "--overwrite",
+    ]);
+    assert_eq!(code, 0, "stderr={stderr}");
 }

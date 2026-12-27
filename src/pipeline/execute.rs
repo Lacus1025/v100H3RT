@@ -1379,22 +1379,164 @@ struct ConditionArtifact {
 
 /// 视觉条件计划（Prompt 前置检查产出：画布 + 帧数）。
 #[derive(Clone, Debug)]
-struct VisualConditionPlan {
-    path: PathBuf,
-    canvas: (usize, usize),
+pub struct VisualConditionPlan {
+    /// 素材路径（相对请求文件目录已解析）。
+    pub path: PathBuf,
+    /// 目标画布（宽, 高，像素）。
+    pub canvas: (usize, usize),
     /// 解码帧数（静图 = 1）。
-    frames: usize,
+    pub frames: usize,
 }
 
 /// 音频条件计划。
 #[derive(Clone, Debug)]
-struct AudioConditionPlan {
-    path: PathBuf,
+pub struct AudioConditionPlan {
+    /// 素材路径（相对请求文件目录已解析）。
+    pub path: PathBuf,
     /// 每声道样本数（0 = 不限，按素材全长）。
-    max_samples: usize,
+    pub max_samples: usize,
     /// 挂接的条件产物槽位：Some(视觉产物下标) = 配对音轨（挂到该剪辑
     /// 产物上）；None = 独立音频（按 audio_plans 顺序追加为独立产物）。
-    slot: Option<usize>,
+    pub slot: Option<usize>,
+}
+
+/// 条件计划（probe 素材 → 画布/帧数/样本数）。
+///
+/// 顺序（即条件产物顺序，与 DiT 布局条件序一致）：参考素材（数组序，
+/// 图与剪辑交错）；音轨随所属剪辑计划，独立音频按数组序追加。素材
+/// 诊断：图片/剪辑须有视频流，音轨/独立音频须有音频流（错误带路径）。
+///
+/// 形状/单位：`canvas` 像素、`frames` 24 fps 帧、`max_samples` 32 kHz
+/// 每声道样本。错误条件：工具缺失（Io）；素材无可用流（Spec，带路径）；
+/// 参考视频不足 5 帧（Shape）。
+pub fn plan_prompt_conditions(
+    request: &GenerateRequest,
+    tool: &FfmpegTool,
+) -> Result<(Vec<VisualConditionPlan>, Vec<AudioConditionPlan>)> {
+    let grid = &request.grid;
+    let mut visual_plans: Vec<VisualConditionPlan> = Vec::new();
+    let mut audio_plans: Vec<AudioConditionPlan> = Vec::new();
+    for reference in &request.references {
+        match reference {
+            Reference::Picture(path) => {
+                let path = request.resolve(path);
+                let probe = demux::probe_media(tool, &path)?;
+                if !probe.is_video || probe.width == 0 || probe.height == 0 {
+                    return Err(
+                        Error::spec(format!("参考图素材无视频画布: {}", path.display()))
+                            .with_path(path.display().to_string()),
+                    );
+                }
+                // 参考图按目标面积/短边上限等比缩小，32 对齐，禁止放大。
+                let canvas = inputs::reference_image_size(
+                    probe.width,
+                    probe.height,
+                    request.width,
+                    request.height,
+                )?;
+                visual_plans.push(VisualConditionPlan {
+                    path,
+                    canvas,
+                    frames: 1,
+                });
+            }
+            Reference::Clip { video, soundtrack } => {
+                let video_path = request.resolve(video);
+                let probe = demux::probe_media(tool, &video_path)?;
+                if !probe.is_video || probe.width == 0 || probe.height == 0 {
+                    return Err(Error::spec(format!(
+                        "参考视频素材无视频画布: {}",
+                        video_path.display()
+                    ))
+                    .with_path(video_path.display().to_string()));
+                }
+                // 参考视频画布走 adapt_canvas（面积上限 768×1344，禁止放大）。
+                let canvas = inputs::reference_video_size(probe.width, probe.height)?;
+                // 参考视频：先限制目标长度再向下对齐 17k+5（少于 5 帧报错）。
+                let frames = demux::reference_frames(grid, probe.duration_secs)?;
+                visual_plans.push(VisualConditionPlan {
+                    path: video_path,
+                    canvas,
+                    frames,
+                });
+                if let Some(soundtrack) = soundtrack {
+                    let soundtrack_path = request.resolve(soundtrack);
+                    let probe = demux::probe_media(tool, &soundtrack_path)?;
+                    if !probe.is_audio {
+                        return Err(Error::spec(format!(
+                            "音轨素材无音频流: {}",
+                            soundtrack_path.display()
+                        ))
+                        .with_path(soundtrack_path.display().to_string()));
+                    }
+                    // 音轨挂到刚登记的剪辑产物（下标 = 视觉产物数 − 1）。
+                    audio_plans.push(AudioConditionPlan {
+                        path: soundtrack_path,
+                        max_samples: 0,
+                        slot: Some(visual_plans.len() - 1),
+                    });
+                }
+            }
+            Reference::Audio(path) => {
+                let path = request.resolve(path);
+                let probe = demux::probe_media(tool, &path)?;
+                if !probe.is_audio {
+                    return Err(
+                        Error::spec(format!("独立音频素材无音频流: {}", path.display()))
+                            .with_path(path.display().to_string()),
+                    );
+                }
+                audio_plans.push(AudioConditionPlan {
+                    path,
+                    max_samples: 0,
+                    slot: None,
+                });
+            }
+        }
+    }
+    Ok((visual_plans, audio_plans))
+}
+
+/// 解复用视频素材（跑 ffmpeg → 读文件 → 校验字节数 → 转 f32 帧）。
+///
+/// 不含解码缓存与临时文件登记：读出的 raw 临时文件由调用方删除。
+/// 返回 `frames` 帧的像素（f32 [0, 1]，行主序 W×H×3），帧数 = 计划帧数
+/// （静图 1 帧；剪辑 = 17k+5 对齐帧数）。
+///
+/// 错误条件：工具缺失/非零退出（Io，带路径）；解复用输出读取失败（Io）；
+/// 字节数 ≠ 帧数 × 单帧字节（Shape，带素材路径）。
+pub fn demux_video_frames(
+    tool: &FfmpegTool,
+    plan: &VisualConditionPlan,
+    out: &Path,
+) -> Result<Vec<Vec<f32>>> {
+    let frames = plan.frames;
+    let demux_plan = VideoDemux {
+        input: plan.path.clone(),
+        out: out.to_path_buf(),
+        width: plan.canvas.0,
+        height: plan.canvas.1,
+        max_frames: frames,
+        still: frames == 1,
+    };
+    tool.run_ffmpeg(&demux_plan.args())?;
+    let bytes = std::fs::read(out).map_err(|error| {
+        Error::io(format!("读取解复用输出失败: {error}")).with_path(out.display().to_string())
+    })?;
+    let frame_bytes = plan.canvas.0 * plan.canvas.1 * 3;
+    if bytes.len() != frames * frame_bytes {
+        return Err(Error::shape(format!(
+            "解复用得到 {} 字节 ≠ {} 帧 × {} 字节（{}）",
+            bytes.len(),
+            frames,
+            frame_bytes,
+            plan.path.display()
+        )));
+    }
+    Ok(bytes
+        .chunks_exact(frame_bytes)
+        .map(|chunk| chunk.iter().map(|byte| *byte as f32 / 255.0).collect())
+        .collect())
 }
 
 /// 执行器配置。
@@ -1983,89 +2125,11 @@ impl Executor {
     /// 图与剪辑交错）；音轨随所属剪辑计划，独立音频按数组序追加。素材
     /// 诊断：图片/剪辑须有视频流，音轨/独立音频须有音频流（错误带路径）。
     fn plan_conditions(&mut self) -> Result<()> {
-        let grid = &self.request.grid;
+        let (visual_plans, audio_plans) = plan_prompt_conditions(&self.request, &self.config.tool)?;
         self.visual_plans.clear();
         self.audio_plans.clear();
-        for reference in &self.request.references {
-            match reference {
-                Reference::Picture(path) => {
-                    let path = self.request.resolve(path);
-                    let probe = demux::probe_media(&self.config.tool, &path)?;
-                    if !probe.is_video || probe.width == 0 || probe.height == 0 {
-                        return Err(Error::spec(format!(
-                            "参考图素材无视频画布: {}",
-                            path.display()
-                        ))
-                        .with_path(path.display().to_string()));
-                    }
-                    // 参考图按目标面积/短边上限等比缩小，32 对齐，禁止放大。
-                    let canvas = inputs::reference_image_size(
-                        probe.width,
-                        probe.height,
-                        self.request.width,
-                        self.request.height,
-                    )?;
-                    self.visual_plans.push(VisualConditionPlan {
-                        path,
-                        canvas,
-                        frames: 1,
-                    });
-                }
-                Reference::Clip { video, soundtrack } => {
-                    let video_path = self.request.resolve(video);
-                    let probe = demux::probe_media(&self.config.tool, &video_path)?;
-                    if !probe.is_video || probe.width == 0 || probe.height == 0 {
-                        return Err(Error::spec(format!(
-                            "参考视频素材无视频画布: {}",
-                            video_path.display()
-                        ))
-                        .with_path(video_path.display().to_string()));
-                    }
-                    // 参考视频画布走 adapt_canvas（面积上限 768×1344，禁止放大）。
-                    let canvas = inputs::reference_video_size(probe.width, probe.height)?;
-                    // 参考视频：先限制目标长度再向下对齐 17k+5（少于 5 帧报错）。
-                    let frames = demux::reference_frames(grid, probe.duration_secs)?;
-                    self.visual_plans.push(VisualConditionPlan {
-                        path: video_path,
-                        canvas,
-                        frames,
-                    });
-                    if let Some(soundtrack) = soundtrack {
-                        let soundtrack_path = self.request.resolve(soundtrack);
-                        let probe = demux::probe_media(&self.config.tool, &soundtrack_path)?;
-                        if !probe.is_audio {
-                            return Err(Error::spec(format!(
-                                "音轨素材无音频流: {}",
-                                soundtrack_path.display()
-                            ))
-                            .with_path(soundtrack_path.display().to_string()));
-                        }
-                        // 音轨挂到刚登记的剪辑产物（下标 = 视觉产物数 − 1）。
-                        self.audio_plans.push(AudioConditionPlan {
-                            path: soundtrack_path,
-                            max_samples: 0,
-                            slot: Some(self.visual_plans.len() - 1),
-                        });
-                    }
-                }
-                Reference::Audio(path) => {
-                    let path = self.request.resolve(path);
-                    let probe = demux::probe_media(&self.config.tool, &path)?;
-                    if !probe.is_audio {
-                        return Err(Error::spec(format!(
-                            "独立音频素材无音频流: {}",
-                            path.display()
-                        ))
-                        .with_path(path.display().to_string()));
-                    }
-                    self.audio_plans.push(AudioConditionPlan {
-                        path,
-                        max_samples: 0,
-                        slot: None,
-                    });
-                }
-            }
-        }
+        self.visual_plans.extend(visual_plans);
+        self.audio_plans.extend(audio_plans);
         Ok(())
     }
 
@@ -2444,32 +2508,7 @@ impl Executor {
         }
         let out = self.next_temp_path(".raw");
         self.resources.register_temp(out.clone());
-        let demux_plan = VideoDemux {
-            input: plan.path.clone(),
-            out: out.clone(),
-            width: plan.canvas.0,
-            height: plan.canvas.1,
-            max_frames: frames,
-            still: frames == 1,
-        };
-        self.config.tool.run_ffmpeg(&demux_plan.args())?;
-        let bytes = std::fs::read(&out).map_err(|error| {
-            Error::io(format!("读取解复用输出失败: {error}")).with_path(out.display().to_string())
-        })?;
-        let frame_bytes = plan.canvas.0 * plan.canvas.1 * 3;
-        if bytes.len() != frames * frame_bytes {
-            return Err(Error::shape(format!(
-                "解复用得到 {} 字节 ≠ {} 帧 × {} 字节（{}）",
-                bytes.len(),
-                frames,
-                frame_bytes,
-                plan.path.display()
-            )));
-        }
-        let pixels: Vec<Vec<f32>> = bytes
-            .chunks_exact(frame_bytes)
-            .map(|chunk| chunk.iter().map(|byte| *byte as f32 / 255.0).collect())
-            .collect();
+        let pixels = demux_video_frames(&self.config.tool, plan, &out)?;
         let _ = std::fs::remove_file(&out);
         self.decoded_pixels.insert(cache_key, pixels.clone());
         Ok(pixels)
@@ -3562,6 +3601,16 @@ impl PreparedPromptBytes {
         for seconds in &prepared.block_times {
             out.extend_from_slice(&seconds.to_bits().to_le_bytes());
         }
+        // digests 数量（u64）；每项 = u32LE grid.height + u32LE grid.width
+        // + u32LE frames + u8 has_soundtrack + u64LE content。
+        out.extend_from_slice(&(prepared.digests.len() as u64).to_le_bytes());
+        for digest in &prepared.digests {
+            out.extend_from_slice(&(digest.grid.height as u32).to_le_bytes());
+            out.extend_from_slice(&(digest.grid.width as u32).to_le_bytes());
+            out.extend_from_slice(&(digest.frames as u32).to_le_bytes());
+            out.push(digest.has_soundtrack as u8);
+            out.extend_from_slice(&digest.content.to_le_bytes());
+        }
         out.push(prepared.deepstack.len() as u8);
         out.extend(f32_to_bytes(&prepared.vision));
         for level in &prepared.deepstack {
@@ -3645,6 +3694,45 @@ impl PreparedPromptBytes {
             );
             block_times.push(f32::from_bits(bits));
         }
+        // digests 数量（u64，to_bytes 约定）；每项 21 字节，越界即报错。
+        let digest_count = u64::from_le_bytes(
+            take(8)?
+                .try_into()
+                .map_err(|_| Error::spec("prepared 缓存损坏"))?,
+        ) as usize;
+        let mut digests = Vec::with_capacity(digest_count);
+        for _ in 0..digest_count {
+            let grid_height = u32::from_le_bytes(
+                take(4)?
+                    .try_into()
+                    .map_err(|_| Error::spec("prepared 缓存损坏"))?,
+            ) as usize;
+            let grid_width = u32::from_le_bytes(
+                take(4)?
+                    .try_into()
+                    .map_err(|_| Error::spec("prepared 缓存损坏"))?,
+            ) as usize;
+            let frames = u32::from_le_bytes(
+                take(4)?
+                    .try_into()
+                    .map_err(|_| Error::spec("prepared 缓存损坏"))?,
+            ) as usize;
+            let has_soundtrack = take(1)?[0] != 0;
+            let content = u64::from_le_bytes(
+                take(8)?
+                    .try_into()
+                    .map_err(|_| Error::spec("prepared 缓存损坏"))?,
+            );
+            digests.push(crate::pipeline::prompt::MaterialDigest {
+                grid: crate::text::display::VisionGrid {
+                    height: grid_height,
+                    width: grid_width,
+                },
+                frames,
+                has_soundtrack,
+                content,
+            });
+        }
         let levels = take(1)?[0] as usize;
         let data = &bytes[cursor..];
         if !matches!(levels, 0 | 3)
@@ -3667,6 +3755,7 @@ impl PreparedPromptBytes {
                 block_times,
                 vision,
                 deepstack,
+                digests,
             },
         })
     }
@@ -3703,6 +3792,7 @@ mod artifact_tests {
             block_times: vec![0.25],
             vision: vec![1., 2.],
             deepstack: vec![vec![3., 4.], vec![5., 6.], vec![7., 8.]],
+            digests: Vec::new(),
         };
         let mut bytes = PreparedPromptBytes::to_bytes(&prompt);
         let decoded = PreparedPromptBytes::from_bytes(&bytes).unwrap().inner;
@@ -3710,6 +3800,61 @@ mod artifact_tests {
         assert_eq!(decoded.deepstack, prompt.deepstack);
         bytes.pop();
         assert!(PreparedPromptBytes::from_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn prepared_bytes_roundtrip_preserves_digests() {
+        use super::PreparedPromptBytes;
+        use crate::pipeline::prompt::MaterialDigest;
+        use crate::text::Tag;
+        use crate::text::display::VisionGrid;
+        let prompt = crate::pipeline::prompt::PreparedPrompt {
+            token_count: 1,
+            ids: vec![crate::text::bpe::IMAGE_PAD],
+            tags: vec![Tag::Vision],
+            positions: vec![[1, 2, 3]],
+            block_times: vec![],
+            vision: vec![1.],
+            deepstack: Vec::new(),
+            digests: vec![
+                MaterialDigest {
+                    grid: VisionGrid {
+                        height: 2,
+                        width: 3,
+                    },
+                    frames: 1,
+                    has_soundtrack: false,
+                    content: 0xABCD,
+                },
+                MaterialDigest {
+                    grid: VisionGrid {
+                        height: 4,
+                        width: 5,
+                    },
+                    frames: 17,
+                    has_soundtrack: true,
+                    content: 0x12345678,
+                },
+            ],
+        };
+        let bytes = PreparedPromptBytes::to_bytes(&prompt);
+        let decoded = PreparedPromptBytes::from_bytes(&bytes).unwrap().inner;
+        assert_eq!(decoded.digests, prompt.digests);
+        assert_eq!(decoded.ids, prompt.ids);
+        assert_eq!(decoded.tags, prompt.tags);
+        assert_eq!(decoded.positions, prompt.positions);
+        assert_eq!(decoded.block_times, prompt.block_times);
+        assert_eq!(decoded.vision, prompt.vision);
+        assert_eq!(decoded.deepstack, prompt.deepstack);
+        assert_eq!(decoded.token_count, prompt.token_count);
+        // 截断 digests 段（首项只剩 17/21 字节）→ 越界报错。
+        let prefix_len = PreparedPromptBytes::to_bytes(&crate::pipeline::prompt::PreparedPrompt {
+            digests: Vec::new(),
+            ..prompt.clone()
+        })
+        .len();
+        let truncated = &bytes[..prefix_len + 8 + 17];
+        assert!(PreparedPromptBytes::from_bytes(truncated).is_err());
     }
     use super::Executor;
 

@@ -133,6 +133,45 @@ target/release/v100h3rt generate --catalog-root "$MODEL_DIR" \
   --budget 16000000000
 ```
 
+### encode-prompt：提示词编码与保存
+
+`encode-prompt` 只运行提示词编码链路（素材解复用与展示预处理、视觉塔、BPE、MRoPE、Qwen prefill），把未归一化 context 与逐 token 模态标签保存为 safetensors。它**不加载** DiT 权重、视频/音频 VAE 与采样器，不进入 Sample/Decode/Mux，不生成视频；只读 DiT 权重头部核对 `text_dim`。
+
+两种输入形式（与 `generate` 相同、互斥）：
+
+- 请求形式：`--request <request.json> --catalog-root <models>`；
+- 直接参数形式：`--model-dir <models> --prompt <文本>`，可选 `--width 832` / `--height 480` / `--frames 81` 与 `--reference-image` / `--image` / `--video` / `--audio`。
+
+`--backend-config`（声明 Qwen/视觉塔结构的 `text` 段）与 `--output`（提示词文件路径，与请求 JSON 里的视频 output 无关）必填。
+
+```sh
+# 请求形式（sm70 构建，GPU 提示词链路；调用方设置 CUDA_VISIBLE_DEVICES 四卡）
+target/release/v100h3rt encode-prompt \
+  --catalog-root "$MODEL_DIR" --backend-config examples/h3-text.json \
+  --request examples/reference.json --output reference-prompt.safetensors
+
+# 直接参数形式（默认构建的 --host-reference 调试路径；
+# backend-config 的 text.dtype 只允许 bf16/fp16）
+target/debug/v100h3rt encode-prompt \
+  --model-dir "$MODEL_DIR" --backend-config <backend-config.json> \
+  --prompt '图中的猫缓慢转头看向窗外，镜头保持固定。' \
+  --reference-image cat.png \
+  --output cat-prompt.safetensors --host-reference
+```
+
+保存文件为标准 4 字节头长 safetensors：
+
+| 键                      | dtype | 形状      | 内容                                            |
+| ----------------------- | ----- | --------- | ----------------------------------------------- |
+| `prompt.context`        | F32   | `[1, L, E]` | Qwen 输出的未归一化 context（行主序 `[L, E]`） |
+| `prompt.tags`           | U8    | `[L]`     | 逐 token 模态标签：0=Vision，1=Text，2=Audio    |
+| `__metadata__.format`   | 字符串 | —         | `v100h3rt-prompt-v1`                            |
+| `__metadata__.token_count` / `hidden` / `input_fingerprint` | 字符串 | — | L、E（十进制）与输入指纹（u64 十进制）     |
+
+`input_fingerprint` 覆盖提示词文本、文本模型/配置/模板版本与实际送入视觉塔的参考素材内容/顺序/网格；**不含** seed/steps/output/overwrite 等采样参数，可据此判断提示词文件是否与当前请求和配置匹配。
+
+写入为原子写（同目录临时文件 + rename），输出已存在时默认拒绝，须 `--overwrite` 才替换。退出码：0 = 成功，1 = 参数/请求/校验失败，2 = 编码（执行）阶段失败。默认构建仅允许 `--host-reference` 调试路径；sm70 构建走 GPU 提示词链路，需 `--backend-config` 并由调用方设置 `CUDA_VISIBLE_DEVICES`（四张互联卡）。
+
 ## 分辨率、帧数与显存
 
 - 宽高均取 32 的倍数。24 fps 下，请求 24、72、120、240 帧时，模型分别生成 39、73、124、243 帧。

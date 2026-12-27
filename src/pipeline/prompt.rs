@@ -93,7 +93,25 @@ pub struct PreparedPrompt {
     pub vision: Vec<f32>,
     /// 视觉占位顺序的三层特征，每层 [pads, hidden]。
     pub deepstack: Vec<Vec<f32>>,
+    /// 视觉塔实际输入顺序的逐素材摘要（纯 T2VA 时为空）。
+    pub digests: Vec<MaterialDigest>,
     pub token_count: usize,
+}
+
+/// 一个素材实际送入视觉塔的输入摘要（展示预处理结果，prepare 阶段计算）。
+///
+/// 形状：`grid` 为展示网格（每边 patch 数）；`content` 为展示后 patch
+/// 张量的 FNV-1a。所有权：值类型。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaterialDigest {
+    /// 展示网格（每边 patch 数）。
+    pub grid: VisionGrid,
+    /// 源帧数（静图 1；视频 = 解复用帧数）。
+    pub frames: usize,
+    /// 是否带配对音轨（影响标签顺序）。
+    pub has_soundtrack: bool,
+    /// 展示后 patch 张量的 FNV-1a（`execute::f32_fingerprint`）。
+    pub content: u64,
 }
 
 /// 提示词编码结果。
@@ -261,6 +279,7 @@ impl PromptHost {
             block_times: tokens.block_times,
             vision: vision_features,
             deepstack,
+            digests: material_digests(&views),
             token_count,
         })
     }
@@ -353,6 +372,7 @@ impl PromptHost {
                 patches: media.patches,
                 meta: media.meta,
                 grid: media.grid,
+                frames: 1,
             });
         }
         for video in job.videos {
@@ -394,6 +414,7 @@ impl PromptHost {
                 patches: media.patches,
                 meta: media.meta,
                 grid: media.grid,
+                frames: video.frames.len(),
             });
         }
         Ok(views)
@@ -448,6 +469,8 @@ struct MaterialView {
     patches: Vec<f32>,
     meta: Vec<PatchMeta>,
     grid: VisionGrid,
+    /// 源帧数（静图 1；视频 = 解复用帧数）。
+    frames: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -479,4 +502,20 @@ fn materials_of(views: &[MaterialView], audios: usize) -> Vec<Material> {
         materials.push(Material::Audio);
     }
     materials
+}
+
+/// 展示视图 → 素材摘要（顺序即视觉塔实际输入顺序）。
+fn material_digests(views: &[MaterialView]) -> Vec<MaterialDigest> {
+    views
+        .iter()
+        .map(|view| MaterialDigest {
+            grid: view.grid,
+            frames: view.frames,
+            has_soundtrack: match view.kind {
+                MaterialKind::Video { has_soundtrack } => has_soundtrack,
+                MaterialKind::Picture => false,
+            },
+            content: super::execute::f32_fingerprint(&view.patches),
+        })
+        .collect()
 }

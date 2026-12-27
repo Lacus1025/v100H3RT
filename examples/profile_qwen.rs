@@ -31,6 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         positions: vec![[0, 0, 0]; tokens],
         block_times: Vec::new(),
         vision: Vec::new(),
+        digests: Vec::new(),
         token_count: tokens,
     };
     let start = std::time::Instant::now();

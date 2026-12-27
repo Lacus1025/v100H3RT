@@ -27,6 +27,7 @@ use v100h3rt::pipeline::execute::{
 #[cfg(feature = "sm70")]
 use v100h3rt::pipeline::gpu::{AsyncMuxOptions, GpuGenerateOptions, build_gpu_executor};
 use v100h3rt::pipeline::prompt::PromptHost;
+use v100h3rt::pipeline::prompt_store;
 use v100h3rt::pipeline::window::WindowPlan;
 use v100h3rt::text::bpe::{LabelSpec, Tokenizer};
 use v100h3rt::text::qwen::{Qwen, QwenConfig};
@@ -65,7 +66,7 @@ fn main() -> ExitCode {
         .unwrap_or(false)
         && matches!(
             args.first().map(String::as_str),
-            Some("inspect" | "sample" | "generate" | "capability")
+            Some("inspect" | "sample" | "generate" | "encode-prompt" | "capability")
         )
     {
         print_help();
@@ -75,6 +76,7 @@ fn main() -> ExitCode {
         Some("inspect") => run_inspect(&args[1..]),
         Some("sample") => run_sample(&args[1..]),
         Some("generate") => run_generate(&args[1..]),
+        Some("encode-prompt") => run_encode(&args[1..]),
         Some("capability") => run_capability(),
         _ => {
             print_help();
@@ -102,11 +104,26 @@ fn print_help() {
     eprintln!("        [--lora-catalog <catalog.json>] [--budget <bytes>] [--host-reference]");
     eprintln!("        [--backend-config <json>] [--ffmpeg <bin>] [--ffprobe <bin>]");
     eprintln!("        [--save-latent <path>] [--save-wav | --video-only] [--overwrite]");
+    eprintln!("  v100h3rt encode-prompt --request <request.json> --catalog-root <models> \\");
+    eprintln!("        --backend-config <json> --output <prompt.safetensors>");
+    eprintln!("        [--ffmpeg <bin>] [--ffprobe <bin>] [--overwrite] [--host-reference]");
+    eprintln!(
+        "  v100h3rt encode-prompt --model-dir <models> --prompt <文本> --backend-config <json> \\"
+    );
+    eprintln!("        --output <prompt.safetensors> [--width 832] [--height 480] [--frames 81]");
+    eprintln!(
+        "        [--reference-image <png>]... [--image <png>]... [--video <mp4>]... [--audio <wav>]..."
+    );
+    eprintln!("        [--ffmpeg <bin>] [--ffprobe <bin>] [--overwrite] [--host-reference]");
     eprintln!("  v100h3rt capability");
     eprintln!("  v100h3rt --help | --version");
     eprintln!(
         "说明：--reference-image 与 --image 均作为 Ref2VA 参考图片；不带任何参考素材时执行纯文生音视频（T2VA）。"
     );
+    eprintln!(
+        "说明：encode-prompt 只跑提示词链路并保存 context，不加载 DiT/VAE/采样器、不生成视频；"
+    );
+    eprintln!("默认构建仅 --host-reference 调试路径，sm70 构建走 GPU 提示词链路。");
 }
 
 struct Options {
@@ -776,6 +793,129 @@ fn parse_positive_usize(text: &str, name: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("{name} 必须为正整数"))
 }
 
+/// encode-prompt 选项：`source` 与 generate 相同（`--request` 或直接参数
+/// 二选一）；`output` 是提示词文件（safetensors），与请求 JSON 里的视频
+/// output 无关。
+struct EncodeOptions {
+    source: GenerateSource,
+    catalog_root: String,
+    ffmpeg: Option<String>,
+    ffprobe: Option<String>,
+    host_reference: bool,
+    backend_config: String,
+    output: String,
+    overwrite: bool,
+}
+
+/// 解析 encode-prompt 参数（手写 while 循环，风格与 `parse_generate_options`
+/// 相同）。
+///
+/// 错误条件：未知参数；`--request` 与直接参数同现；直接模式缺 `--prompt`；
+/// 缺 `--output`/`--backend-config`/`--catalog-root`；width/height/frames
+/// 非正整数。直接参数默认 width 832、height 480、frames 81（与 generate
+/// 相同）；seed/steps 不暴露为 flag（请求 JSON 固定填 0/8）。
+fn parse_encode_options(args: &[String]) -> Result<EncodeOptions, String> {
+    let mut request = None;
+    let mut prompt = None;
+    let mut width = 832usize;
+    let mut height = 480usize;
+    let mut frames = 81usize;
+    let mut output = None;
+    let mut images = Vec::new();
+    let mut videos = Vec::new();
+    let mut audios = Vec::new();
+    let mut direct_seen = false;
+    let mut catalog_root = None;
+    let mut ffmpeg = None;
+    let mut ffprobe = None;
+    let mut host_reference = false;
+    let mut backend_config = None;
+    let mut overwrite = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--request" => request = Some(value(args, &mut i, "--request")?),
+            "--catalog-root" | "--model-dir" => {
+                catalog_root = Some(value(args, &mut i, "--model-dir/--catalog-root")?)
+            }
+            "--prompt" => {
+                direct_seen = true;
+                prompt = Some(value(args, &mut i, "--prompt")?);
+            }
+            "--width" => {
+                direct_seen = true;
+                width = parse_positive_usize(&value(args, &mut i, "--width")?, "width")?;
+            }
+            "--height" => {
+                direct_seen = true;
+                height = parse_positive_usize(&value(args, &mut i, "--height")?, "height")?;
+            }
+            "--frames" => {
+                direct_seen = true;
+                frames = parse_positive_usize(&value(args, &mut i, "--frames")?, "frames")?;
+            }
+            "--output" => output = Some(value(args, &mut i, "--output")?),
+            "--reference-image" => {
+                direct_seen = true;
+                images.push(value(args, &mut i, "--reference-image")?);
+            }
+            "--image" => {
+                direct_seen = true;
+                images.push(value(args, &mut i, "--image")?);
+            }
+            "--video" => {
+                direct_seen = true;
+                videos.push(value(args, &mut i, "--video")?);
+            }
+            "--audio" => {
+                direct_seen = true;
+                audios.push(value(args, &mut i, "--audio")?);
+            }
+            "--ffmpeg" => ffmpeg = Some(value(args, &mut i, "--ffmpeg")?),
+            "--ffprobe" => ffprobe = Some(value(args, &mut i, "--ffprobe")?),
+            "--host-reference" => host_reference = true,
+            "--backend-config" => backend_config = Some(value(args, &mut i, "--backend-config")?),
+            "--overwrite" | "--force" => overwrite = true,
+            other => return Err(format!("未知参数 {other}")),
+        }
+        // 标志已连同取值一起消费，跳到下一个参数。
+        i += 1;
+    }
+    let source = if let Some(request) = request {
+        if direct_seen {
+            return Err("--request 不能与命令行生成参数混用（请把高级配置写入 JSON）".to_owned());
+        }
+        GenerateSource::Request(request)
+    } else {
+        GenerateSource::Direct(DirectGenerateOptions {
+            prompt: prompt.ok_or_else(|| "缺少 --prompt".to_owned())?,
+            width,
+            height,
+            frames,
+            // 编码不采样：seed/steps 不暴露，请求 JSON 固定填 0/8。
+            steps: 8,
+            seed: 0,
+            // 编码不生成视频；请求 output 仅作占位（临时请求随即丢弃）。
+            output: output.clone().ok_or_else(|| "缺少 --output".to_owned())?,
+            images,
+            videos,
+            audios,
+            lora: None,
+            lora_strength: 1.0,
+        })
+    };
+    Ok(EncodeOptions {
+        source,
+        catalog_root: catalog_root.ok_or_else(|| "缺少 --catalog-root".to_owned())?,
+        ffmpeg,
+        ffprobe,
+        host_reference,
+        backend_config: backend_config.ok_or_else(|| "缺少 --backend-config".to_owned())?,
+        output: output.ok_or_else(|| "缺少 --output".to_owned())?,
+        overwrite,
+    })
+}
+
 /// 直接命令行参数生成的临时请求文件；执行结束前保持其目录存在，
 /// 使 `GenerateRequest` 的相对素材路径基准始终有效。
 struct TempRequest {
@@ -1160,21 +1300,27 @@ fn ensure_output_available(
     Ok(())
 }
 
+/// 生成预检查（素材文件 + 模型文件 + turbo 登记）。
+///
+/// `lora_catalog` 为 None 时用默认 `catalog/v100.json`；`video_only` 时
+/// 无音频请求可缺音频 VAE。
 fn validate_generate_preflight(
     request: &GenerateRequest,
-    options: &GenerateOptions,
+    catalog_root: &str,
+    lora_catalog: Option<&str>,
+    video_only: bool,
 ) -> Result<(), String> {
     request
         .check_media_files()
         .map_err(|error| error.to_string())?;
-    let root = Path::new(&options.catalog_root);
+    let root = Path::new(catalog_root);
     for (name, relative) in [
         ("dit", &request.models.dit),
         ("text", &request.models.text),
         ("video_vae", &request.models.video_vae),
         ("audio_vae", &request.models.audio_vae),
     ] {
-        if options.video_only && !request.has_audio() && name == "audio_vae" {
+        if video_only && !request.has_audio() && name == "audio_vae" {
             continue;
         }
         let path = root.join(relative);
@@ -1183,10 +1329,7 @@ fn validate_generate_preflight(
         }
     }
     if request.turbo.is_some() {
-        let catalog_path = options
-            .lora_catalog
-            .as_deref()
-            .unwrap_or("catalog/v100.json");
+        let catalog_path = lora_catalog.unwrap_or("catalog/v100.json");
         let catalog = v100h3rt::lora::parse::Catalog::load(Path::new(catalog_path))
             .map_err(|error| format!("读取 LoRA 登记表 {catalog_path} 失败：{error}"))?;
         request
@@ -1231,7 +1374,12 @@ fn run_generate(args: &[String]) -> ExitCode {
         eprintln!("generate: {message}");
         return ExitCode::from(1);
     }
-    if let Err(message) = validate_generate_preflight(&request, &options) {
+    if let Err(message) = validate_generate_preflight(
+        &request,
+        &options.catalog_root,
+        options.lora_catalog.as_deref(),
+        options.video_only,
+    ) {
         eprintln!("generate: 预检查失败：{message}");
         return ExitCode::from(1);
     }
@@ -1383,6 +1531,152 @@ fn print_generate_report(report: &v100h3rt::pipeline::execute::GenerateReport) {
     }
 }
 
+// ===========================================================================
+// encode-prompt：请求 → 校验 → 提示词后端 → 编码 + 保存
+// ===========================================================================
+//
+// 退出码：0 = 成功；1 = 参数/请求/校验失败；2 = 执行（编码）失败。只跑
+// 提示词链路（解复用 + 展示预处理、视觉塔、BPE、MRoPE、Qwen prefill），
+// 不加载 DiT/VAE/采样器，不生成视频；不检查/不终止/不驱逐其他用户 GPU
+// 进程，CUDA_VISIBLE_DEVICES 由调用方传。
+
+fn run_encode(args: &[String]) -> ExitCode {
+    let options = match parse_encode_options(args) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("encode-prompt: {message}");
+            return ExitCode::from(1);
+        }
+    };
+    // 构建门控：默认构建且未带 --host-reference 时提前失败（不读任何文件）。
+    if !options.host_reference {
+        #[cfg(not(feature = "sm70"))]
+        {
+            println!("GPU 执行需要 --features sm70 构建（项目内 native 运行时与 CUDA 工具链）");
+            println!(
+                "主机参考前向仅允许 --host-reference 调试开关（且须 --backend-config 声明结构）"
+            );
+            println!("CUDA_VISIBLE_DEVICES 由调用方传；本 CLI 不调度显卡、不动其他用户进程");
+            return ExitCode::from(2);
+        }
+    }
+    // 构造/读取请求（与 run_generate 相同；直接模式 seed/steps 固定 0/8）。
+    let mut _request_temp: Option<TempRequest> = None;
+    let request = match &options.source {
+        GenerateSource::Request(path) => match GenerateRequest::read(Path::new(path)) {
+            Ok(request) => request,
+            Err(error) => {
+                eprintln!("encode-prompt: {error}");
+                return ExitCode::from(1);
+            }
+        },
+        GenerateSource::Direct(direct) => {
+            match build_direct_request(direct, &options.catalog_root, false) {
+                Ok((request, temp)) => {
+                    _request_temp = Some(temp);
+                    request
+                }
+                Err(error) => {
+                    eprintln!("encode-prompt: {error}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    };
+    // 输出文件检查（提示词文件，与请求 JSON 的视频 output 无关）。
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            eprintln!("encode-prompt: 读取当前目录失败：{error}");
+            return ExitCode::from(1);
+        }
+    };
+    let output_abs = match absolute_lexical(&options.output, &cwd) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("encode-prompt: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    if output_abs.is_dir() {
+        eprintln!("encode-prompt: 输出路径是目录：{}", output_abs.display());
+        return ExitCode::from(1);
+    }
+    if output_abs.exists() && !options.overwrite {
+        eprintln!(
+            "encode-prompt: 输出文件已存在：{}；使用 --overwrite 允许替换（失败时保留旧文件）",
+            output_abs.display()
+        );
+        return ExitCode::from(1);
+    }
+    if let Err(message) = validate_generate_preflight(&request, &options.catalog_root, None, false)
+    {
+        eprintln!("encode-prompt: 预检查失败：{message}");
+        return ExitCode::from(1);
+    }
+    let started = Instant::now();
+    // 构造提示词后端（只解析 config + 读 DiT 头，不装载权重）。
+    let config_path = Path::new(&options.backend_config);
+    let catalog_root = Path::new(&options.catalog_root);
+    let (prompt_host, config_digest) = if options.host_reference {
+        match build_host_prompt_host(config_path, catalog_root, &request) {
+            Ok(backend) => backend,
+            Err(message) => {
+                eprintln!("encode-prompt: {message}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        #[cfg(feature = "sm70")]
+        {
+            match build_gpu_prompt_host(config_path, catalog_root, &request) {
+                Ok(backend) => backend,
+                Err(message) => {
+                    eprintln!("encode-prompt: {message}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        #[cfg(not(feature = "sm70"))]
+        {
+            // 不可达：默认构建非 host-reference 已在构建门控退出（2）。
+            unreachable!("默认构建非 --host-reference 已在构建门控退出")
+        }
+    };
+    // FFmpeg 工具链（路径可配；缺失在执行期报「工具缺失」）。
+    let tool = match (&options.ffmpeg, &options.ffprobe) {
+        (Some(ffmpeg), Some(ffprobe)) => FfmpegTool::with_paths(ffmpeg.clone(), ffprobe.clone()),
+        (Some(ffmpeg), None) => FfmpegTool::with_paths(ffmpeg.clone(), "ffprobe"),
+        (None, Some(ffprobe)) => FfmpegTool::with_paths("ffmpeg", ffprobe.clone()),
+        (None, None) => FfmpegTool::default_paths(),
+    };
+    // 编码 + 写文件（编码阶段失败退出 2）。
+    match prompt_store::encode_to_file(
+        &request,
+        &prompt_host,
+        &tool,
+        &request.models.text,
+        &config_digest,
+        &output_abs,
+        options.overwrite,
+    ) {
+        Ok(report) => {
+            println!(
+                "编码完成：tokens={}，hidden={}，视觉素材={}，input_fingerprint={:x}",
+                report.token_count, report.hidden, report.materials, report.input_fingerprint
+            );
+            println!("输出：{}", report.output.display());
+            println!("耗时：{:.3} s", report.elapsed.as_secs_f64());
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("encode-prompt: 编码失败：{error}");
+            eprintln!("  耗时：{:.3} s", started.elapsed().as_secs_f64());
+            ExitCode::from(2)
+        }
+    }
+}
+
 // ---------------- --host-reference 后端构造（结构显式声明，不猜） ----------------
 
 type JsonValue = v100h3rt::json::Value;
@@ -1523,6 +1817,154 @@ fn load_dit_weights(
         tensors.insert(name, values);
     }
     Ok((spec, tensors))
+}
+
+/// encode-prompt 解析出的文本后端结构（主机参考与 GPU 后端共用）。
+///
+/// 只解析 backend-config 的 `text` 段并读 DiT 权重头部（核对 `text_dim`），
+/// 不装载任何权重。`vision` 仅主机参考为 Some（GPU 文本后端不挂视觉塔）；
+/// `text_weights` 为相对 catalog 根解析后的权重路径；`config_digest` 是
+/// `text` 段规范化摘要，供 input_fingerprint 用。
+struct EncodeTextBackend {
+    qwen: QwenConfig,
+    source: WeightSource,
+    vision: Option<VisionConfig>,
+    text_weights: PathBuf,
+    config_digest: Vec<u8>,
+}
+
+/// 解析 backend-config `text` 段并核对 DiT 头（encode-prompt 共用）。
+///
+/// 错误条件：config 不可读 / JSON 损坏 / 缺字段 / dtype 不符（文案与
+/// generate 现有两处一致：`for_gpu` 为 false 时 int4_convrot 报「INT4
+/// ConvRot 未接通」）；Qwen hidden 与 DiT text_dim 不符（backend-config
+/// 与模型不一致）；DiT 头不可读（带路径）。
+fn load_encode_text_backend(
+    config_path: &Path,
+    catalog_root: &Path,
+    request: &GenerateRequest,
+    for_gpu: bool,
+) -> Result<EncodeTextBackend, String> {
+    let config_text = std::fs::read_to_string(config_path)
+        .map_err(|error| format!("backend-config 不可读：{error}"))?;
+    let root = v100h3rt::json::parse(&config_text)
+        .map_err(|error| format!("backend-config JSON 解析失败：{error}"))?;
+    let text_cfg = json_object(&root, "text")?;
+    let config_digest = prompt_store::config_digest(text_cfg);
+    let text_weights = catalog_root.join(json_str(text_cfg, "weights")?);
+    let source = match json_str(text_cfg, "dtype")?.as_str() {
+        "bf16" => WeightSource::Bf16(text_weights.clone()),
+        "fp16" => WeightSource::Fp16(text_weights.clone()),
+        "int4_convrot" if for_gpu => WeightSource::Int4ConvRot(text_weights.clone()),
+        other if for_gpu => {
+            return Err(format!(
+                "text.dtype 须为 bf16/fp16/int4_convrot（实际 {other:?}；其他源格式须先经登记加载路径）"
+            ));
+        }
+        other => {
+            return Err(format!(
+                "text.dtype 须为 bf16/fp16（实际 {other:?}；INT4 ConvRot 未接通）"
+            ));
+        }
+    };
+    let qwen_cfg = json_object(text_cfg, "qwen")?;
+    let qwen = QwenConfig {
+        vocab: json_usize(qwen_cfg, "vocab", "qwen")?,
+        layers: json_usize(qwen_cfg, "layers", "qwen")?,
+        hidden: json_usize(qwen_cfg, "hidden", "qwen")?,
+        q_heads: json_usize(qwen_cfg, "q_heads", "qwen")?,
+        kv_heads: json_usize(qwen_cfg, "kv_heads", "qwen")?,
+        head_dim: json_usize(qwen_cfg, "head_dim", "qwen")?,
+        ffn: json_usize(qwen_cfg, "ffn", "qwen")?,
+        rope_freqs: json_usize(qwen_cfg, "rope_freqs", "qwen")?,
+        rope_base: json_f64(qwen_cfg, "rope_base", "qwen")?,
+        rms_eps: json_f32(qwen_cfg, "rms_eps", "qwen")?,
+    };
+    // 主机参考需要视觉塔结构（GPU 文本后端不挂，保持 None）。
+    let vision = if for_gpu {
+        None
+    } else {
+        let vision_cfg = json_object(text_cfg, "vision")?;
+        let deepstack_layers = match vision_cfg.get("deepstack_layers") {
+            None | Some(JsonValue::Null) => None,
+            Some(_) => {
+                let layers = json_usize_array(vision_cfg, "deepstack_layers", "vision")?;
+                if layers.len() != 3 {
+                    return Err("vision.deepstack_layers 须恰 3 项（或 null）".to_owned());
+                }
+                Some([layers[0], layers[1], layers[2]])
+            }
+        };
+        Some(VisionConfig {
+            hidden: json_usize(vision_cfg, "hidden", "vision")?,
+            out_dim: json_usize(vision_cfg, "out_dim", "vision")?,
+            layers: json_usize(vision_cfg, "layers", "vision")?,
+            heads: json_usize(vision_cfg, "heads", "vision")?,
+            head_dim: json_usize(vision_cfg, "head_dim", "vision")?,
+            ffn: json_usize(vision_cfg, "ffn", "vision")?,
+            pos_grid: json_usize(vision_cfg, "pos_grid", "vision")?,
+            ln_eps: json_f32(vision_cfg, "ln_eps", "vision")?,
+            gelu_tanh: json_bool(vision_cfg, "gelu_tanh", "vision")?,
+            rotary_theta: json_f32(vision_cfg, "rotary_theta", "vision")?,
+            deepstack_layers,
+        })
+    };
+    // DiT 头：只读头部核对 text_dim，不解码任何张量数据。
+    let dit_path = catalog_root.join(&request.models.dit);
+    let index = Index::open(&dit_path).map_err(|error| format!("打开 DiT 权重失败：{error}"))?;
+    let spec =
+        ModelSpec::from_header(&index).map_err(|error| format!("DiT 规格推导失败：{error}"))?;
+    if qwen.hidden != spec.text_dim {
+        return Err(format!(
+            "Qwen hidden {} 与 DiT text_dim {} 不符（backend-config 与模型不一致）",
+            qwen.hidden, spec.text_dim
+        ));
+    }
+    Ok(EncodeTextBackend {
+        qwen,
+        source,
+        vision,
+        text_weights,
+        config_digest,
+    })
+}
+
+/// 主机参考提示词后端（两种构建都可用；`--host-reference` 时选用）。
+///
+/// 返回 `(PromptHost, text 段摘要)`：DiT 从文件头核对结构；Qwen/视觉塔/
+/// 词嵌入的结构与装载方式与 `build_host_executor` 相同（错误文案带
+/// 「装载失败：」前缀）。
+///
+/// 错误条件：config 缺失/字段不符（见 `load_encode_text_backend`）；
+/// 权重文件不可读/形状不符（带路径诊断）；组件构造失败。
+fn build_host_prompt_host(
+    config_path: &Path,
+    catalog_root: &Path,
+    request: &GenerateRequest,
+) -> Result<(PromptHost, Vec<u8>), String> {
+    let backend = load_encode_text_backend(config_path, catalog_root, request, false)?;
+    let vision = backend
+        .vision
+        .ok_or_else(|| "内部错误：主机参考后端缺少 vision 段".to_owned())?;
+    let qwen_weights = load_qwen(&backend.text_weights, backend.source.clone(), &backend.qwen)
+        .map_err(|error| format!("Qwen 权重装载失败：{error}"))?;
+    let vision_weights = load_vision(&backend.text_weights, backend.source.clone(), &vision)
+        .map_err(|error| format!("视觉塔权重装载失败：{error}"))?;
+    let embeds = load_embeddings(
+        &backend.text_weights,
+        backend.source,
+        backend.qwen.vocab,
+        backend.qwen.hidden,
+    )
+    .map_err(|error| format!("词嵌入装载失败：{error}"))?;
+    let prompt_host = PromptHost::new(
+        LabelSpec::default(),
+        Tokenizer::h3().map_err(|error| format!("tokenizer 构造失败：{error}"))?,
+        Vision::new(vision, vision_weights).map_err(|error| format!("视觉塔构造失败：{error}"))?,
+        Qwen::new(backend.qwen, qwen_weights).map_err(|error| format!("Qwen 构造失败：{error}"))?,
+        embeds,
+    );
+    Ok((prompt_host, backend.config_digest))
 }
 
 fn decode_tensor(
@@ -1681,6 +2123,34 @@ fn load_gpu_prompt_host(
     }
     PromptHost::text_gpu(qwen_config, source)
         .map_err(|error| format!("GPU 文本后端构造失败：{error}"))
+}
+
+/// sm70 GPU 提示词后端（未带 `--host-reference` 时选用）。
+///
+/// 先做 `CUDA_VISIBLE_DEVICES` 四卡检查（逐字复用
+/// `build_gpu_generate_executor` 的三段检查与提示），再构造 TP4 纯文本
+/// 提示词链路；返回 `(PromptHost, text 段摘要)`。
+///
+/// 错误条件：`CUDA_VISIBLE_DEVICES` 未设置/非恰好四张卡；config/权重
+/// 不可读；Qwen hidden 与 DiT text_dim 不符；GPU 文本后端构造失败
+/// （带底层原因）。
+#[cfg(feature = "sm70")]
+fn build_gpu_prompt_host(
+    config_path: &Path,
+    catalog_root: &Path,
+    request: &GenerateRequest,
+) -> Result<(PromptHost, Vec<u8>), String> {
+    let visible = std::env::var("CUDA_VISIBLE_DEVICES")
+        .map_err(|_| "TP4 需要调用方显式设置 CUDA_VISIBLE_DEVICES 为四张互联的卡".to_owned())?;
+    let cards: Vec<_> = visible.split(',').map(str::trim).collect();
+    if cards.len() != 4 || cards.iter().any(|v| v.is_empty() || *v == "-1") {
+        return Err("TP4 需要 CUDA_VISIBLE_DEVICES 恰好列出四张可见卡".to_owned());
+    }
+    eprintln!("TP4 逻辑 rank 0..3 按 CUDA_VISIBLE_DEVICES={visible} 排列，实际设备以 PCI 地址为准");
+    let backend = load_encode_text_backend(config_path, catalog_root, request, true)?;
+    let prompt_host = PromptHost::text_gpu(backend.qwen, backend.source)
+        .map_err(|error| format!("GPU 文本后端构造失败：{error}"))?;
+    Ok((prompt_host, backend.config_digest))
 }
 
 /// `--host-reference` 后端构造：DiT 从文件头推导结构；Qwen/视觉塔/词嵌入/
