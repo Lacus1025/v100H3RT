@@ -1550,8 +1550,10 @@ pub struct ExecutorConfig {
     pub lora_catalog: PathBuf,
     /// FFmpeg 工具链（路径可配）。
     pub tool: FfmpegTool,
-    /// 提示词链路主机参考。
-    pub prompt_host: PromptHost,
+    /// 提示词链路主机参考。`None` = 保存的提示词路径（`generate
+    /// --saved-prompt`）：Prompt 阶段整体省略，context/tags 由
+    /// [`Executor::inject_saved_prompt`] 注入。
+    pub prompt_host: Option<PromptHost>,
     /// 视频 VAE 编码器（条件 latent）。
     pub video_encoder: Option<VideoEncoder>,
     /// 音频 VAE 编码器（条件 latent）。
@@ -1719,7 +1721,12 @@ impl Executor {
     /// 错误条件：catalog 不可读/未登记（Spec/Io，带路径）；画布为 0
     /// （Spec）。
     pub fn new(request: GenerateRequest, config: ExecutorConfig) -> Result<Self> {
-        let stages = schedule(request.has_visual(), request.has_audio());
+        let mut stages = schedule(request.has_visual(), request.has_audio());
+        // 保存的提示词路径（无提示词后端）：省略 Prompt 阶段，
+        // context/tags 由 `inject_saved_prompt` 注入。
+        if config.prompt_host.is_none() {
+            stages.retain(|stage| *stage != Stage::Prompt);
+        }
         let stage_plan = StageOffloadPlan::build(&stages)?;
         if request.turbo.is_some() {
             let catalog = Catalog::load(&config.lora_catalog)?;
@@ -1962,6 +1969,61 @@ impl Executor {
     pub fn video_only(&mut self, overwrite: bool) {
         self.silent = Some(overwrite);
         self.stages.retain(|s| *s != Stage::DecodeAudio);
+    }
+
+    /// 注入 `encode-prompt` 保存的 context/tags（保存的提示词路径，
+    /// `prompt_host = None`）。
+    ///
+    /// 须在 `run()` 之前调用。校验：
+    /// - 仅保存的提示词路径允许（prompt_host 必须为 None）；
+    /// - L = tags 长度 > 0；context 长度 = L × text_dim（采样器 spec）；
+    ///   数值全有限；
+    /// - 请求含视觉参考时 tags 不能全为 Text（与 Prompt 后检查一致）；
+    /// - 预计算条件计划（Encode 阶段依赖；正常路径由 Prompt 前置检查
+    ///   完成，保存的提示词路径没有 Prompt 阶段）。
+    ///
+    /// 错误条件：非保存路径（Spec）；L=0/长度不符（Shape，带值）；
+    /// 非有限值（Tensor）；全文本标签（Spec）；条件 probe 失败
+    /// （同 Prompt 前置检查，带路径）。
+    pub fn inject_saved_prompt(&mut self, context: Vec<f32>, tags: Vec<Tag>) -> Result<()> {
+        if self.config.prompt_host.is_some() {
+            return Err(Error::spec(
+                "inject_saved_prompt 仅用于保存的提示词路径（prompt_host 必须为 None）",
+            ));
+        }
+        let text_dim = self.config.sampler.spec().text_dim;
+        let token_count = tags.len();
+        if token_count == 0 {
+            return Err(Error::shape("保存的提示词 token 数 L=0"));
+        }
+        let expected = token_count
+            .checked_mul(text_dim)
+            .ok_or_else(|| Error::shape("保存的提示词 context 元素数溢出"))?;
+        if context.len() != expected {
+            return Err(Error::shape(format!(
+                "保存的提示词 context {} 元素 ≠ {} token × text_dim {text_dim}",
+                context.len(),
+                token_count
+            )));
+        }
+        let non_finite = context.iter().filter(|value| !value.is_finite()).count();
+        if non_finite > 0 {
+            return Err(Error::tensor(
+                "context",
+                format!("含 {non_finite} 个非有限值"),
+            ));
+        }
+        if self.request.has_visual() && tags.iter().all(|tag| *tag == Tag::Text) {
+            return Err(Error::spec(
+                "保存的提示词标签全为文本（视觉占位必须为 Vision，不能全设为文本）",
+            ));
+        }
+        // 条件计划（正常路径由 Prompt 前置检查计算；本路径在注入时预做）。
+        self.plan_conditions()?;
+        self.context = Some(context);
+        self.tags = Some(tags);
+        self.token_count = token_count;
+        Ok(())
     }
 
     /// 运行完整状态机。
@@ -2351,6 +2413,11 @@ impl Executor {
     // ---------------- Prompt ----------------
 
     fn run_prompt(&mut self) -> Result<()> {
+        if self.config.prompt_host.is_none() {
+            return Err(Error::spec(
+                "Prompt 阶段缺少提示词后端（保存的提示词路径应省略本阶段）",
+            ));
+        }
         // 解复用（真实 FFmpeg 参数数组；缺失报「工具缺失」）。两阶段：
         // 先克隆计划逐个解复用（demux 需要 &mut self，不能持有 self.visual_plans
         // 借用），把帧缓冲收进稳定缓冲；再借稳定缓冲构造输入视图
@@ -2415,17 +2482,24 @@ impl Executor {
         let prepared = match self.config.hooks.lookup(&prompt_key) {
             Some(bytes) => PreparedPromptBytes::from_bytes(&bytes)?.inner,
             None => {
-                let prepared = self
+                let host = self
                     .config
                     .prompt_host
-                    .prepare_ordered(&job, &self.request.references)?;
+                    .as_ref()
+                    .expect("前置检查已确认 Some");
+                let prepared = host.prepare_ordered(&job, &self.request.references)?;
                 self.config
                     .hooks
                     .store(&prompt_key, PreparedPromptBytes::to_bytes(&prepared));
                 prepared
             }
         };
-        let hidden = self.config.prompt_host.hidden();
+        let hidden = self
+            .config
+            .prompt_host
+            .as_ref()
+            .expect("前置检查已确认 Some")
+            .hidden();
         let context_key = CacheKey {
             slot: CacheSlot::Context,
             fingerprint: prompt_key.fingerprint ^ (hidden as u64),
@@ -2433,7 +2507,12 @@ impl Executor {
         let context = match self.config.hooks.lookup(&context_key) {
             Some(bytes) => f32_from_bytes(&bytes)?,
             None => {
-                let output = self.config.prompt_host.forward(&prepared)?;
+                let host = self
+                    .config
+                    .prompt_host
+                    .as_ref()
+                    .expect("前置检查已确认 Some");
+                let output = host.forward(&prepared)?;
                 self.config
                     .hooks
                     .store(&context_key, f32_to_bytes(&output.context));

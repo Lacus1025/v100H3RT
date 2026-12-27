@@ -398,7 +398,8 @@ pub struct AsyncMuxOptions {
 
 /// GPU 生成选项（生产入口；sm70）。
 ///
-/// 所有权：`prompt_host` 移入执行器配置；其余为值。
+/// 所有权：`prompt_host` 移入执行器配置（保存的提示词路径为 None）；
+/// 其余为值。
 #[derive(Clone, Debug)]
 pub struct GpuGenerateOptions {
     /// 模型相对路径基准（`request.models` 之下）。
@@ -407,8 +408,9 @@ pub struct GpuGenerateOptions {
     pub lora_catalog: PathBuf,
     /// FFmpeg 工具链（Mux 阶段 / 素材 probe）。
     pub tool: FfmpegTool,
-    /// 提示词前端（生产 CLI 用 PromptHost::text_gpu，DiT 消费其 context）。
-    pub prompt_host: PromptHost,
+    /// 提示词前端（生产 CLI 用 PromptHost::text_gpu，DiT 消费其 context）；
+    /// 保存的提示词路径为 None（不构造文本后端、不需要 backend-config）。
+    pub prompt_host: Option<PromptHost>,
     /// VAE 设备 id（须落在调用方 `CUDA_VISIBLE_DEVICES` 可见集合内）。
     pub vae_device_id: i32,
     /// 视频解码 tile 边长（像素；训练尺寸 256，生产默认 288）。

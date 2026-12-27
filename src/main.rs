@@ -99,11 +99,15 @@ fn print_help() {
         "        [--reference-image <png>]... [--image <png>]... [--video <mp4>]... [--audio <wav>]..."
     );
     eprintln!("        [--lora <safetensors>] [--lora-strength 1.0] [--overwrite]");
-    eprintln!("        [--budget <bytes>] [--window <max_latent_t>[:overlap]]");
+    eprintln!(
+        "        [--budget <bytes>] [--window <max_latent_t>[:overlap]] [--saved-prompt <prompt.safetensors>]"
+    );
     eprintln!("  v100h3rt generate --request <request.json> --catalog-root <models>");
     eprintln!("        [--lora-catalog <catalog.json>] [--budget <bytes>] [--host-reference]");
     eprintln!("        [--backend-config <json>] [--ffmpeg <bin>] [--ffprobe <bin>]");
-    eprintln!("        [--save-latent <path>] [--save-wav | --video-only] [--overwrite]");
+    eprintln!(
+        "        [--save-latent <path>] [--save-wav | --video-only] [--overwrite] [--saved-prompt <prompt.safetensors>]"
+    );
     eprintln!("  v100h3rt encode-prompt --request <request.json> --catalog-root <models> \\");
     eprintln!("        --backend-config <json> --output <prompt.safetensors>");
     eprintln!("        [--ffmpeg <bin>] [--ffprobe <bin>] [--overwrite] [--host-reference]");
@@ -124,6 +128,19 @@ fn print_help() {
         "说明：encode-prompt 只跑提示词链路并保存 context，不加载 DiT/VAE/采样器、不生成视频；"
     );
     eprintln!("默认构建仅 --host-reference 调试路径，sm70 构建走 GPU 提示词链路。");
+    eprintln!(
+        "说明：generate --saved-prompt <prompt.safetensors> 复用 encode-prompt 的保存结果：\
+         跳过文本编码阶段（不加载 Qwen/视觉塔/词嵌入），请求仍负责参考素材、\
+         几何、seed、steps、output 与模型路径；提示词文本/文本模型/参考素材\
+         变化时拒绝复用（seed/steps/output 等采样参数可改）。"
+    );
+    eprintln!("示例：先 encode-prompt 保存提示词，再 generate --saved-prompt 复用：");
+    eprintln!("  v100h3rt encode-prompt --request <request.json> --catalog-root <models> \\");
+    eprintln!("        --backend-config <json> --output <prompt.safetensors>");
+    eprintln!("  v100h3rt generate --request <request.json> --catalog-root <models> \\");
+    eprintln!(
+        "        --saved-prompt <prompt.safetensors> --budget 16000000000 [--output <out.mp4>]"
+    );
 }
 
 struct Options {
@@ -590,6 +607,8 @@ struct GenerateOptions {
     budget: usize,
     host_reference: bool,
     backend_config: Option<String>,
+    /// 保存的提示词文件（`encode-prompt` 输出；跳过 Prompt 阶段）。
+    saved_prompt: Option<String>,
     save_latent: Option<String>,
     save_wav: bool,
     video_only: bool,
@@ -628,6 +647,7 @@ fn parse_generate_options(args: &[String]) -> Result<GenerateOptions, String> {
     let mut budget = 0usize;
     let mut host_reference = false;
     let mut backend_config = None;
+    let mut saved_prompt = None;
     let mut save_latent = None;
     let mut save_wav = false;
     let mut video_only = false;
@@ -715,6 +735,7 @@ fn parse_generate_options(args: &[String]) -> Result<GenerateOptions, String> {
             }
             "--host-reference" => host_reference = true,
             "--backend-config" => backend_config = Some(value(args, &mut i, "--backend-config")?),
+            "--saved-prompt" => saved_prompt = Some(value(args, &mut i, "--saved-prompt")?),
             "--save-latent" => save_latent = Some(value(args, &mut i, "--save-latent")?),
             "--save-wav" => save_wav = true,
             "--video-only" => video_only = true,
@@ -778,6 +799,7 @@ fn parse_generate_options(args: &[String]) -> Result<GenerateOptions, String> {
         budget,
         host_reference,
         backend_config,
+        saved_prompt,
         save_latent,
         save_wav,
         video_only,
@@ -1339,6 +1361,74 @@ fn validate_generate_preflight(
     Ok(())
 }
 
+/// `--backend-config` `text` 段的规范化摘要（generate --saved-prompt 带
+/// backend-config 时，用于重核 input_fingerprint 全值）。
+///
+/// 只解析 JSON，不装载任何权重。
+/// 错误条件：config 不可读 / JSON 解析失败 / `text` 不是对象（文案与
+/// `load_encode_text_backend` 一致）。
+fn text_config_digest(config_path: &Path) -> Result<Vec<u8>, String> {
+    let config_text = std::fs::read_to_string(config_path)
+        .map_err(|error| format!("backend-config 不可读：{error}"))?;
+    let root = v100h3rt::json::parse(&config_text)
+        .map_err(|error| format!("backend-config JSON 解析失败：{error}"))?;
+    let text_cfg = json_object(&root, "text")?;
+    Ok(prompt_store::config_digest(text_cfg))
+}
+
+/// `--saved-prompt` 加载 + 校验（GPU/VAE 资源初始化之前）。
+///
+/// 顺序：请求 DiT 头（只读头，推导 text_dim）→ 提示词文件读取与结构
+/// 校验（format/形状/有限值/L>0/E==text_dim）→ 标签与 input_fingerprint
+/// 逐分量重核（提示词文本/文本模型/参考素材实际视觉预处理输入；带
+/// backend-config 时再核全值）。详见 `prompt_store::load_for_request`。
+///
+/// 错误条件：DiT 头不可读（带路径）；提示词文件不可读/结构不符（带
+/// 提示词文件路径）；分量不符（Spec，带提示词文件路径与分量）。
+fn load_saved_prompt(
+    options: &GenerateOptions,
+    request: &GenerateRequest,
+) -> Result<Option<prompt_store::PromptStore>, String> {
+    let Some(path) = &options.saved_prompt else {
+        return Ok(None);
+    };
+    let cwd = std::env::current_dir().map_err(|error| format!("读取当前目录失败：{error}"))?;
+    let prompt_path = absolute_lexical(path, &cwd)?;
+    // DiT 头：只读头部推导 text_dim，不装载权重。
+    let dit_path = Path::new(&options.catalog_root).join(&request.models.dit);
+    let index = Index::open(&dit_path).map_err(|error| format!("打开 DiT 权重失败：{error}"))?;
+    let spec =
+        ModelSpec::from_header(&index).map_err(|error| format!("DiT 规格推导失败：{error}"))?;
+    let text_dim = spec.text_dim;
+    drop(index);
+    // 带 --backend-config 时，额外重核 input_fingerprint 全值（文本配置段）。
+    let config_digest = match options.backend_config.as_deref() {
+        Some(config_path) => Some(text_config_digest(Path::new(config_path))?),
+        None => None,
+    };
+    let tool = match (&options.ffmpeg, &options.ffprobe) {
+        (Some(ffmpeg), Some(ffprobe)) => FfmpegTool::with_paths(ffmpeg.clone(), ffprobe.clone()),
+        (Some(ffmpeg), None) => FfmpegTool::with_paths(ffmpeg.clone(), "ffprobe"),
+        (None, Some(ffprobe)) => FfmpegTool::with_paths("ffmpeg", ffprobe.clone()),
+        (None, None) => FfmpegTool::default_paths(),
+    };
+    let store = prompt_store::load_for_request(
+        &prompt_path,
+        request,
+        text_dim,
+        &tool,
+        config_digest.as_deref(),
+    )
+    .map_err(|error| error.to_string())?;
+    eprintln!(
+        "复用保存的提示词：{}（L={}，hidden={}；跳过文本编码）",
+        prompt_path.display(),
+        store.token_count,
+        store.hidden
+    );
+    Ok(Some(store))
+}
+
 fn run_generate(args: &[String]) -> ExitCode {
     let options = match parse_generate_options(args) {
         Ok(options) => options,
@@ -1383,6 +1473,15 @@ fn run_generate(args: &[String]) -> ExitCode {
         eprintln!("generate: 预检查失败：{message}");
         return ExitCode::from(1);
     }
+    // --saved-prompt：在任何 GPU/VAE 资源初始化之前读取并校验提示词文件
+    // （只读 DiT 头推导 text_dim；素材侧只做 probe/解复用/展示预处理）。
+    let saved_prompt = match load_saved_prompt(&options, &request) {
+        Ok(store) => store,
+        Err(message) => {
+            eprintln!("generate: {message}");
+            return ExitCode::from(1);
+        }
+    };
     let started = Instant::now();
     print_stage_plan(&request);
     let mut executor = if options.host_reference {
@@ -1415,6 +1514,15 @@ fn run_generate(args: &[String]) -> ExitCode {
             }
         }
     };
+    if let Some(store) = &saved_prompt {
+        match executor.inject_saved_prompt(store.context.clone(), store.tags.clone()) {
+            Ok(()) => {}
+            Err(error) => {
+                eprintln!("generate: 注入保存的提示词失败：{error}");
+                return ExitCode::from(1);
+            }
+        }
+    }
     if options.host_reference && options.video_only {
         executor.video_only(options.overwrite);
     }
@@ -2014,19 +2122,14 @@ fn decode_tensor(
 /// 权重头与 h3 登记结构装载；文本提示词后端沿用 `--backend-config` 的
 /// 显式结构（纯文本 Qwen/词嵌入，键名按 catalog 7 号 schema，不猜）。
 ///
-/// 错误条件：缺 `--backend-config`；配置/权重不可读；Qwen hidden 与
-/// DiT text_dim 不符；GPU 执行器构造失败（带底层原因）。
+/// 错误条件：缺 `--backend-config`（`--saved-prompt` 除外：不构造文本
+/// 后端）；配置/权重不可读；Qwen hidden 与 DiT text_dim 不符；GPU
+/// 执行器构造失败（带底层原因）。
 #[cfg(feature = "sm70")]
 fn build_gpu_generate_executor(
     request: &GenerateRequest,
     options: &GenerateOptions,
 ) -> Result<Executor, String> {
-    let Some(config_path) = &options.backend_config else {
-        return Err(
-            "sm70 GPU 生成需要 --backend-config：文本提示词链路的 Qwen/词嵌入结构须显式声明（不猜）"
-                .to_owned(),
-        );
-    };
     let visible = std::env::var("CUDA_VISIBLE_DEVICES")
         .map_err(|_| "TP4 需要调用方显式设置 CUDA_VISIBLE_DEVICES 为四张互联的卡".to_owned())?;
     let cards: Vec<_> = visible.split(',').map(str::trim).collect();
@@ -2035,7 +2138,20 @@ fn build_gpu_generate_executor(
     }
     eprintln!("TP4 逻辑 rank 0..3 按 CUDA_VISIBLE_DEVICES={visible} 排列，实际设备以 PCI 地址为准");
     let catalog_root = PathBuf::from(&options.catalog_root);
-    let prompt_host = load_gpu_prompt_host(&catalog_root, Path::new(config_path), request)?;
+    // --saved-prompt：不构造文本后端（Qwen/词嵌入不装载，backend-config 非必填）。
+    let prompt_host = if options.saved_prompt.is_some() {
+        None
+    } else {
+        let config_path = options.backend_config.as_ref().ok_or_else(|| {
+            "sm70 GPU 生成需要 --backend-config：文本提示词链路的 Qwen/词嵌入结构须显式声明（不猜）"
+                .to_owned()
+        })?;
+        Some(load_gpu_prompt_host(
+            &catalog_root,
+            Path::new(config_path),
+            request,
+        )?)
+    };
     let tool = match (&options.ffmpeg, &options.ffprobe) {
         (Some(ffmpeg), Some(ffprobe)) => FfmpegTool::with_paths(ffmpeg.clone(), ffprobe.clone()),
         (Some(ffmpeg), None) => FfmpegTool::with_paths(ffmpeg.clone(), "ffprobe"),
@@ -2156,29 +2272,31 @@ fn build_gpu_prompt_host(
 /// `--host-reference` 后端构造：DiT 从文件头推导结构；Qwen/视觉塔/词嵌入/
 /// VAE 的结构全部来自 `--backend-config`（拒绝猜测 checkpoint 键与数值）。
 ///
-/// 错误条件：config 缺失/字段不符；权重文件不可读/形状不符（带路径诊断）；
-/// Qwen hidden 与 DiT text_dim 不符。
-fn build_host_executor(
-    request: &GenerateRequest,
-    options: &GenerateOptions,
-) -> Result<Executor, String> {
-    let Some(config_path) = &options.backend_config else {
-        return Err(
-            "--host-reference 需要 --backend-config：Qwen/视觉塔/VAE 结构显式声明（不猜）"
-                .to_owned(),
-        );
-    };
+/// 错误条件：DiT 头不可读；config 缺失/字段不符；权重文件不可读/形状
+/// 不符（带路径诊断）；Qwen hidden 与 DiT text_dim 不符。
+/// `--saved-prompt` 时跳过文本链路（`prompt_host = None`）：不加载
+/// Qwen/视觉塔/词嵌入、不实例化提示词编码器、不要求 `--backend-config`。
+/// 注意：主机参考的 VAE 结构仍来自 `--backend-config`，故 `--host-reference`
+/// 与 `--saved-prompt` 同用时该参数仍必填（sm70 路径则不需要）。
+
+/// 主机参考文本链路（Qwen / 视觉塔 / 词嵌入；键名按 catalog 7 号 schema）。
+///
+/// 结构全部来自 `--backend-config` 的 `text` 段（拒绝猜测 checkpoint 键
+/// 与数值）；`text_dim` 由 DiT 头推导，与 Qwen hidden 对账。
+///
+/// 错误条件：config 不可读/JSON 损坏/缺字段/dtype 不符（文案同
+/// `load_encode_text_backend` 主机分支）；权重文件不可读/形状不符
+/// （带路径诊断）；Qwen hidden 与 DiT text_dim 不符。
+fn build_host_prompt_backend(
+    config_path: &Path,
+    catalog_root: &Path,
+    text_dim: usize,
+) -> Result<PromptHost, String> {
     let config_text = std::fs::read_to_string(config_path)
         .map_err(|error| format!("backend-config 不可读：{error}"))?;
     let root = v100h3rt::json::parse(&config_text)
         .map_err(|error| format!("backend-config JSON 解析失败：{error}"))?;
-    let catalog_root = Path::new(&options.catalog_root);
 
-    // DiT（结构从文件头推导）。
-    let dit_path = catalog_root.join(&request.models.dit);
-    let (spec, tensors) = load_dit_weights(&dit_path)?;
-
-    // 文本链路（Qwen / 视觉塔 / 词嵌入；键名按 catalog 7 号 schema）。
     let text_cfg = json_object(&root, "text")?;
     let text_weights = catalog_root.join(json_str(text_cfg, "weights")?);
     let source = match json_str(text_cfg, "dtype")?.as_str() {
@@ -2233,20 +2351,53 @@ fn build_host_executor(
         .map_err(|error| format!("视觉塔权重装载失败：{error}"))?;
     let embeds = load_embeddings(&text_weights, source, qwen_config.vocab, qwen_config.hidden)
         .map_err(|error| format!("词嵌入装载失败：{error}"))?;
-    if qwen_config.hidden != spec.text_dim {
+    if qwen_config.hidden != text_dim {
         return Err(format!(
             "Qwen hidden {} 与 DiT text_dim {} 不符（backend-config 与模型不一致）",
-            qwen_config.hidden, spec.text_dim
+            qwen_config.hidden, text_dim
         ));
     }
-    let prompt_host = PromptHost::new(
+    Ok(PromptHost::new(
         LabelSpec::default(),
         Tokenizer::h3().map_err(|error| format!("tokenizer 构造失败：{error}"))?,
         Vision::new(vision_config, vision_weights)
             .map_err(|error| format!("视觉塔构造失败：{error}"))?,
         Qwen::new(qwen_config, qwen_weights).map_err(|error| format!("Qwen 构造失败：{error}"))?,
         embeds,
-    );
+    ))
+}
+
+fn build_host_executor(
+    request: &GenerateRequest,
+    options: &GenerateOptions,
+) -> Result<Executor, String> {
+    let Some(config_path) = &options.backend_config else {
+        return Err(
+            "--host-reference 需要 --backend-config：Qwen/视觉塔/VAE 结构显式声明（不猜）"
+                .to_owned(),
+        );
+    };
+    let config_text = std::fs::read_to_string(config_path)
+        .map_err(|error| format!("backend-config 不可读：{error}"))?;
+    let root = v100h3rt::json::parse(&config_text)
+        .map_err(|error| format!("backend-config JSON 解析失败：{error}"))?;
+    let catalog_root = Path::new(&options.catalog_root);
+
+    // DiT（结构从文件头推导）。
+    let dit_path = catalog_root.join(&request.models.dit);
+    let (spec, tensors) = load_dit_weights(&dit_path)?;
+
+    // 文本链路（Qwen / 视觉塔 / 词嵌入；键名按 catalog 7 号 schema）。
+    // --saved-prompt：整体跳过（见函数文档）。
+    let prompt_host = if options.saved_prompt.is_some() {
+        None
+    } else {
+        Some(build_host_prompt_backend(
+            Path::new(config_path),
+            catalog_root,
+            spec.text_dim,
+        )?)
+    };
 
     // 视频 VAE（编/解码器共用一个权重文件与 latent 统计）。
     let video_cfg = json_object(&root, "video_vae")?;

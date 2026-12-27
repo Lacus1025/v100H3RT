@@ -528,7 +528,7 @@ fn build_executor_config(
         catalog_root: base.to_path_buf(),
         lora_catalog: PathBuf::from(CATALOG),
         tool: FfmpegTool::default_paths(),
-        prompt_host: build_prompt_host(),
+        prompt_host: Some(build_prompt_host()),
         video_encoder: Some(
             VideoEncoder::new(
                 VideoEncoderConfig::chunk_test(),

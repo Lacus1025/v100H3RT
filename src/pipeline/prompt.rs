@@ -230,33 +230,17 @@ impl PromptHost {
         self.prepare_ordered(job, &[])
     }
 
+    /// 展示 + 视觉塔 + BPE（按请求参考列表定序，Qwen 之前）。
+    ///
+    /// 视图/素材定序见 [`views_and_materials`]；本方法在其上补视觉塔
+    /// 特征与占位核对。
     pub(super) fn prepare_ordered(
         &self,
         job: &PromptJob<'_>,
         refs: &[super::Reference],
     ) -> Result<PreparedPrompt> {
-        let mut views = self.display_views(job)?;
-        let mut materials = materials_of(&views, job.audios);
-        if !refs.is_empty() {
-            use super::Reference;
-            let clips = views.split_off(job.pictures.len());
-            let (mut pics, mut clips) = (views.into_iter(), clips.into_iter());
-            views = Vec::new();
-            materials.clear();
-            for item in refs {
-                let view = match item {
-                    Reference::Audio(_) => {
-                        materials.push(Material::Audio);
-                        continue;
-                    }
-                    Reference::Picture(_) => pics.next(),
-                    Reference::Clip { .. } => clips.next(),
-                }
-                .ok_or_else(|| Error::shape("参考列表与视觉素材数不符"))?;
-                materials.extend(materials_of(std::slice::from_ref(&view), 0));
-                views.push(view);
-            }
-        }
+        let views = display_views(job)?;
+        let (views, materials) = views_and_materials(views, job, refs)?;
         let (vision_features, deepstack) = self.vision_features(&views)?;
         let tokens = h3_prompt(&self.tokenizer, self.labels, &materials, job.prompt)?;
         let pads = tokens
@@ -348,78 +332,6 @@ impl PromptHost {
         self.forward(&prepared)
     }
 
-    /// 展示预处理（逐素材；顺序：静图 → 视频，与 BPE 占位顺序一致）。
-    fn display_views(&self, job: &PromptJob<'_>) -> Result<Vec<MaterialView>> {
-        let mut views: Vec<MaterialView> =
-            Vec::with_capacity(job.pictures.len() + job.videos.len());
-        for picture in job.pictures {
-            if picture.pixels.len() != picture.width * picture.height * 3 {
-                return Err(Error::shape(format!(
-                    "静图像素 {} 不是 {}×{}×3",
-                    picture.pixels.len(),
-                    picture.width,
-                    picture.height
-                )));
-            }
-            let frame = Frame {
-                width: picture.width,
-                height: picture.height,
-                pixels: picture.pixels,
-            };
-            let media = patch_picture(&frame)?;
-            views.push(MaterialView {
-                kind: MaterialKind::Picture,
-                patches: media.patches,
-                meta: media.meta,
-                grid: media.grid,
-                frames: 1,
-            });
-        }
-        for video in job.videos {
-            if video.frames.is_empty() {
-                return Err(Error::spec("参考视频帧序列为空"));
-            }
-            for frame in video.frames {
-                if frame.len() != video.width * video.height * 3 {
-                    return Err(Error::shape(format!(
-                        "参考视频帧像素 {} 不是 {}×{}×3",
-                        frame.len(),
-                        video.width,
-                        video.height
-                    )));
-                }
-            }
-            let frames: Vec<Frame<'_>> = video
-                .frames
-                .iter()
-                .map(|pixels| Frame {
-                    width: video.width,
-                    height: video.height,
-                    pixels,
-                })
-                .collect();
-            let mut media = patch_video(&frames, DisplayOptions::default())?;
-            // H3 补齐奇数尾帧时同时复制原时间戳。
-            if media.frame_times.len() % 2 == 1 {
-                let t = *media.frame_times.last().unwrap();
-                let start = media.meta.len() - media.grid.patches();
-                for p in &mut media.meta[start..] {
-                    p.timestamp = t;
-                }
-            }
-            views.push(MaterialView {
-                kind: MaterialKind::Video {
-                    has_soundtrack: video.has_soundtrack,
-                },
-                patches: media.patches,
-                meta: media.meta,
-                grid: media.grid,
-                frames: video.frames.len(),
-            });
-        }
-        Ok(views)
-    }
-
     /// 视觉塔（逐素材；token 序 = 块 → 块行 → 块列，拼接后与占位段一致）。
     fn vision_features(&self, views: &[MaterialView]) -> Result<(Vec<f32>, Vec<Vec<f32>>)> {
         let mut base = Vec::new();
@@ -460,6 +372,115 @@ impl PromptHost {
         }
         Ok((base, deep))
     }
+}
+
+/// 展示预处理（逐素材；顺序：静图 → 视频，与 BPE 占位顺序一致）。
+///
+/// 纯函数（无后端依赖）：像素形状不符报 Shape，参考视频帧序列为空报
+/// Spec。`generate --saved-prompt` 的素材摘要重算也走这里。
+fn display_views(job: &PromptJob<'_>) -> Result<Vec<MaterialView>> {
+    let mut views: Vec<MaterialView> = Vec::with_capacity(job.pictures.len() + job.videos.len());
+    for picture in job.pictures {
+        if picture.pixels.len() != picture.width * picture.height * 3 {
+            return Err(Error::shape(format!(
+                "静图像素 {} 不是 {}×{}×3",
+                picture.pixels.len(),
+                picture.width,
+                picture.height
+            )));
+        }
+        let frame = Frame {
+            width: picture.width,
+            height: picture.height,
+            pixels: picture.pixels,
+        };
+        let media = patch_picture(&frame)?;
+        views.push(MaterialView {
+            kind: MaterialKind::Picture,
+            patches: media.patches,
+            meta: media.meta,
+            grid: media.grid,
+            frames: 1,
+        });
+    }
+    for video in job.videos {
+        if video.frames.is_empty() {
+            return Err(Error::spec("参考视频帧序列为空"));
+        }
+        for frame in video.frames {
+            if frame.len() != video.width * video.height * 3 {
+                return Err(Error::shape(format!(
+                    "参考视频帧像素 {} 不是 {}×{}×3",
+                    frame.len(),
+                    video.width,
+                    video.height
+                )));
+            }
+        }
+        let frames: Vec<Frame<'_>> = video
+            .frames
+            .iter()
+            .map(|pixels| Frame {
+                width: video.width,
+                height: video.height,
+                pixels,
+            })
+            .collect();
+        let mut media = patch_video(&frames, DisplayOptions::default())?;
+        // H3 补齐奇数尾帧时同时复制原时间戳。
+        if media.frame_times.len() % 2 == 1 {
+            let t = *media.frame_times.last().unwrap();
+            let start = media.meta.len() - media.grid.patches();
+            for p in &mut media.meta[start..] {
+                p.timestamp = t;
+            }
+        }
+        views.push(MaterialView {
+            kind: MaterialKind::Video {
+                has_soundtrack: video.has_soundtrack,
+            },
+            patches: media.patches,
+            meta: media.meta,
+            grid: media.grid,
+            frames: video.frames.len(),
+        });
+    }
+    Ok(views)
+}
+
+/// 按请求参考列表重排展示视图与 BPE 素材（图/剪辑交错，音频只进素材）。
+///
+/// `refs` 为空时保持 job 序（静图 → 视频 → 独立音频计数）。
+/// 错误条件：参考列表与视觉素材数不符（Shape）。
+fn views_and_materials(
+    views: Vec<MaterialView>,
+    job: &PromptJob<'_>,
+    refs: &[super::Reference],
+) -> Result<(Vec<MaterialView>, Vec<Material>)> {
+    if refs.is_empty() {
+        let materials = materials_of(&views, job.audios);
+        return Ok((views, materials));
+    }
+    use super::Reference;
+    let mut views = views;
+    let clips = views.split_off(job.pictures.len());
+    let (mut pics, mut clips) = (views.into_iter(), clips.into_iter());
+    let mut ordered = Vec::new();
+    let mut materials = Vec::new();
+    for item in refs {
+        let view = match item {
+            Reference::Audio(_) => {
+                materials.push(Material::Audio);
+                continue;
+            }
+            Reference::Picture(_) => pics.next(),
+            Reference::Clip { .. } => clips.next(),
+        }
+        .ok_or_else(|| Error::shape("参考列表与视觉素材数不符"))?;
+        materials.extend(materials_of(std::slice::from_ref(&view), 0));
+        ordered.push(view);
+    }
+    Ok((ordered, materials))
 }
 
 /// 一个视觉素材的展示预处理结果（类型 + patch 张量 + 元数据 + 网格）。
@@ -518,4 +539,22 @@ fn material_digests(views: &[MaterialView]) -> Vec<MaterialDigest> {
             content: super::execute::f32_fingerprint(&view.patches),
         })
         .collect()
+}
+
+/// 参考素材「实际视觉预处理输入」摘要（不跑视觉塔、不跑 Qwen、
+/// 不加载任何模型权重）。
+///
+/// 顺序即视觉塔实际输入顺序（参考列表序，图/剪辑交错），与
+/// `prepare_ordered` 的 `digests` 逐位一致；供 `prompt_store` 在
+/// encode-prompt 与 generate --saved-prompt 两端用同一口径重算指纹。
+///
+/// 错误条件：展示失败（Shape/Spec，与 `PromptHost::prepare` 一致）；
+/// 参考列表与视觉素材数不符（Shape）。
+pub fn reference_digests(
+    job: &PromptJob<'_>,
+    refs: &[super::Reference],
+) -> Result<Vec<MaterialDigest>> {
+    let views = display_views(job)?;
+    let (ordered, _materials) = views_and_materials(views, job, refs)?;
+    Ok(material_digests(&ordered))
 }

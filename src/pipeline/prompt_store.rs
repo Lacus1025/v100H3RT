@@ -1,4 +1,4 @@
-//! 提示词编码结果的保存与读取（标准 safetensors，v100h3rt-prompt-v1）。
+//! 提示词编码结果的保存与读取（标准 safetensors，v100h3rt-prompt-v2）。
 //!
 //! `encode-prompt` 只跑提示词链路（解复用 + 展示预处理、视觉塔、BPE、
 //! MRoPE、Qwen prefill），不加载 DiT/VAE/采样器；结果保存为 4 字节小端
@@ -8,15 +8,20 @@
 //! - `prompt.tags`：U8，形状 `[L]`，取值 0/1/2 = Vision/Text/Audio
 //!   （`crate::text::Tag`）；
 //! - `__metadata__`（全部字符串）：`format`、`token_count`（L 十进制）、
-//!   `hidden`（E 十进制）、`input_fingerprint`（u64 十进制）。
+//!   `hidden`（E 十进制）、`input_fingerprint`（u64 十进制）、
+//!   `prompt_text`（提示词原文）、`text_model`（文本模型相对路径）、
+//!   `ref_digest`（参考素材部分指纹，u64 十进制）。
 //!
 //! 约束：
 //! - 原子写 + 覆盖保护：先写同目录临时文件，全部成功后 rename；任何失败
 //!   删除临时文件，原文件保持不动；输出已存在时默认拒绝替换
 //!   （`overwrite=false`）。
 //! - `input_fingerprint` 识别影响编码结果的输入（提示词文本、文本模型/
-//!   配置/模板版本、实际送入视觉塔的参考素材内容/顺序/网格），不含
+//!   配置/模板版本、参考素材种类/顺序/内容/实际视觉预处理输入），不含
 //!   seed/steps/output/overwrite 等采样参数。
+//! - `generate --saved-prompt` 复用前经 [`load_for_request`] 重核
+//!   input_fingerprint 各分量（提示词文本/文本模型/参考素材实际视觉
+//!   预处理输入；带 backend-config 时再核全值），任一不符即拒绝。
 //! - 零外部 crate：JSON 头手工拼装，数值用标准库。
 
 use std::fs::File;
@@ -26,19 +31,27 @@ use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 use crate::media::tool::FfmpegTool;
+use crate::pipeline::Reference;
 use crate::pipeline::execute::{
     GenerateRequest, demux_video_frames, fnv1a, plan_prompt_conditions,
 };
-use crate::pipeline::prompt::{PictureInput, PreparedPrompt, PromptHost, PromptJob, VideoInput};
+use crate::pipeline::prompt::{MaterialDigest, reference_digests};
+use crate::pipeline::prompt::{PictureInput, PromptHost, PromptJob, VideoInput};
 use crate::text::Tag;
 use crate::weights::header::{Index, TensorInfo};
 
 /// 格式版本标识（`__metadata__` 的 `format` 值）。
-pub const FORMAT: &str = "v100h3rt-prompt-v1";
+pub const FORMAT: &str = "v100h3rt-prompt-v2";
 /// context 张量键（F32，形状 `[1, L, E]`）。
 pub const CONTEXT_KEY: &str = "prompt.context";
 /// 标签张量键（U8，形状 `[L]`，取值 0/1/2）。
 pub const TAGS_KEY: &str = "prompt.tags";
+/// 提示词原文元数据键（与请求 JSON 的 `prompt` 一致）。
+pub const PROMPT_TEXT_KEY: &str = "prompt_text";
+/// 文本模型相对路径元数据键（与请求 `models.text` 一致）。
+pub const TEXT_MODEL_KEY: &str = "text_model";
+/// 参考素材部分指纹元数据键（u64 十进制；见 [`reference_fingerprint`]）。
+pub const REF_DIGEST_KEY: &str = "ref_digest";
 
 /// 提示词编码结果（读取校验后的内存视图）。
 ///
@@ -56,6 +69,12 @@ pub struct PromptStore {
     pub token_count: usize,
     /// 影响编码结果的输入指纹。
     pub input_fingerprint: u64,
+    /// 提示词原文（写入时来自请求）。
+    pub prompt_text: String,
+    /// 文本模型相对路径（写入时来自请求 models.text）。
+    pub text_model: String,
+    /// 参考素材部分指纹（`ref_digest`；含参考种类/顺序与视觉预处理输入）。
+    pub ref_digest: u64,
 }
 
 impl PromptStore {
@@ -64,6 +83,8 @@ impl PromptStore {
     /// 形状/单位：`context` 行主序 `[L, hidden]`（长度须 = hidden × L，
     /// L>0、hidden>0）；`tags` 长度须 = L（Rust `Tag` 保证取值只含
     /// 0/1/2）；`input_fingerprint` 为 u64。
+    /// `ref_digest`/`prompt_text`/`text_model` 写入 `__metadata__`（JSON
+    /// 字符串转义；v2 格式）。
     /// 所有权：非拥有视图；文件写入后关闭。
     /// 错误条件：长度/有限性校验失败（Shape/Tensor，带路径）；输出路径是
     /// 目录（Io，带路径）；文件已存在且 overwrite=false（Io，带路径，
@@ -75,6 +96,9 @@ impl PromptStore {
         tags: &[Tag],
         hidden: usize,
         input_fingerprint: u64,
+        ref_digest: u64,
+        prompt_text: &str,
+        text_model: &str,
         overwrite: bool,
     ) -> Result<()> {
         let path_text = path.display().to_string();
@@ -116,8 +140,10 @@ impl PromptStore {
         let header = format!(
             "{{\"{CONTEXT_KEY}\":{{\"dtype\":\"F32\",\"shape\":[1,{token_count},{hidden}],\"data_offsets\":[0,{context_bytes}]}}\
              ,\"{TAGS_KEY}\":{{\"dtype\":\"U8\",\"shape\":[{token_count}],\"data_offsets\":[{context_bytes},{total}]}}\
-             ,\"__metadata__\":{{\"format\":\"{FORMAT}\",\"token_count\":\"{token_count}\",\"hidden\":\"{hidden}\",\"input_fingerprint\":\"{input_fingerprint}\"}}}}",
+             ,\"__metadata__\":{{\"format\":\"{FORMAT}\",\"token_count\":\"{token_count}\",\"hidden\":\"{hidden}\",\"input_fingerprint\":\"{input_fingerprint}\",\"{PROMPT_TEXT_KEY}\":{prompt_json},\"{TEXT_MODEL_KEY}\":{model_json},\"{REF_DIGEST_KEY}\":\"{ref_digest}\"}}}}",
             total = context_bytes + token_count,
+            prompt_json = json_escape(prompt_text),
+            model_json = json_escape(text_model),
         );
 
         // 先写同目录临时文件，全部成功后 rename；任何失败删除临时文件，原文件不动。
@@ -139,6 +165,8 @@ impl PromptStore {
     /// - 结构：恰好两个张量（多出/缺失即 Header/MissingKey 错）；
     /// - 元数据：`format` 须为 [`FORMAT`]，`token_count`/`hidden`/
     ///   `input_fingerprint` 须为十进制整数且与 shape 一致（Header，带键名）；
+    ///   `prompt_text`/`text_model` 须为字符串、`ref_digest` 须为十进制
+    ///   整数（v2；缺失报 Header，带键名）；
     /// - dtype：context F32 / tags U8（Tensor，带键名）；
     /// - shape：context `[1, L, E]`、tags `[L]`、batch=1、L>0（Shape）；
     /// - `expected_hidden` 为 Some 时须等于 E（Spec）；
@@ -178,6 +206,16 @@ impl PromptStore {
                 "input_fingerprint 必须是非负整数，实际 {fingerprint_text:?}"
             ))
             .with_key("input_fingerprint")
+            .with_path(path_text.clone())
+        })?;
+        let prompt_text = Self::metadata_str(&index, PROMPT_TEXT_KEY, &path_text)?;
+        let text_model = Self::metadata_str(&index, TEXT_MODEL_KEY, &path_text)?;
+        let ref_digest_text = Self::metadata_str(&index, REF_DIGEST_KEY, &path_text)?;
+        let ref_digest: u64 = ref_digest_text.parse().map_err(|_| {
+            Error::header(format!(
+                "{REF_DIGEST_KEY} 必须是非负整数，实际 {ref_digest_text:?}"
+            ))
+            .with_key(REF_DIGEST_KEY)
             .with_path(path_text.clone())
         })?;
 
@@ -256,6 +294,9 @@ impl PromptStore {
             hidden,
             token_count,
             input_fingerprint,
+            prompt_text,
+            text_model,
+            ref_digest,
         })
     }
 
@@ -368,21 +409,103 @@ fn write_file(path: &Path, header: &str, context: &[f32], tags: &[Tag]) -> Resul
         .map_err(|e| Error::io(format!("落盘失败: {e}")).with_path(path_text))
 }
 
+/// 参考素材在请求中的顺序化视图（指纹分量；顺序 = 请求 references 列表序，
+/// 图/剪辑/音频交错）。
+///
+/// `kind`：0=Picture、1=Clip、2=Audio（与 [`Reference`] 变体对应）；
+/// 视觉素材（kind 0/1）携带「实际视觉预处理输入」摘要，音频为 `None`
+/// （音频没有视觉摘要，但 `<Audio j>` 占位标签位置随列表序变化，
+/// 种类与位置本身参与编码结果）。
+#[derive(Debug, Clone)]
+pub struct ReferencePart {
+    /// 种类：0=Picture、1=Clip、2=Audio。
+    pub kind: u8,
+    /// 视觉素材摘要（kind 0/1 为 Some；kind 2 为 None）。
+    pub digest: Option<MaterialDigest>,
+}
+
+/// 请求 references → 顺序化视图（视觉摘要按视觉参考出现序逐一挂载）。
+///
+/// `digests` 须为视觉塔实际输入顺序（= 视觉参考列表序）的摘要；数量与
+/// 视觉参考数不符即报错（Shape）。
+pub fn reference_parts(
+    request: &GenerateRequest,
+    digests: &[MaterialDigest],
+) -> Result<Vec<ReferencePart>> {
+    let mut parts: Vec<ReferencePart> = Vec::with_capacity(request.references.len());
+    let mut visual = 0usize;
+    for reference in &request.references {
+        match reference {
+            Reference::Audio(_) => parts.push(ReferencePart {
+                kind: 2,
+                digest: None,
+            }),
+            Reference::Picture(_) | Reference::Clip { .. } => {
+                if visual >= digests.len() {
+                    let expected = request
+                        .references
+                        .iter()
+                        .filter(|r| !matches!(r, Reference::Audio(_)))
+                        .count();
+                    return Err(Error::shape(format!(
+                        "视觉素材摘要不足：参考列表需 {expected} 份，实际 {} 份",
+                        digests.len()
+                    )));
+                }
+                let kind = if matches!(reference, Reference::Picture(_)) {
+                    0
+                } else {
+                    1
+                };
+                parts.push(ReferencePart {
+                    kind,
+                    digest: Some(digests[visual].clone()),
+                });
+                visual += 1;
+            }
+        }
+    }
+    if visual != digests.len() {
+        return Err(Error::shape(format!(
+            "视觉素材摘要数（{}）与视觉参考数（{visual}）不符",
+            digests.len()
+        )));
+    }
+    Ok(parts)
+}
+
+/// 顺序化视图字节段（指纹的素材部分；每份参考先写 kind u8，视觉素材
+/// 再写 grid.height u32LE、grid.width u32LE、frames u32LE、
+/// has_soundtrack u8、content u64LE；顺序 = 请求 references 列表序）。
+pub fn reference_bytes(parts: &[ReferencePart]) -> Vec<u8> {
+    let mut data = Vec::new();
+    for part in parts {
+        data.push(part.kind);
+        if let Some(digest) = &part.digest {
+            data.extend_from_slice(&(digest.grid.height as u32).to_le_bytes());
+            data.extend_from_slice(&(digest.grid.width as u32).to_le_bytes());
+            data.extend_from_slice(&(digest.frames as u32).to_le_bytes());
+            data.push(digest.has_soundtrack as u8);
+            data.extend_from_slice(&digest.content.to_le_bytes());
+        }
+    }
+    data
+}
+
 /// input_fingerprint 计算（FNV-1a；识别影响编码结果的输入）。
 ///
-/// 布局：`b"v100h3rt-prompt-v1:h3:"` + model（request.models.text 相对路径）
-/// + 0x00 + config_digest + 0x00 + prompt 原文 + 0x00 + 逐素材（prepared.digests
-/// 顺序：grid.height u32LE、grid.width u32LE、frames u32LE、has_soundtrack
-/// u8、content u64LE）+ audios u64LE。前缀中的 `h3` 是模板版本标记
-/// （Tokenizer::h3 + LabelSpec::default + h3_prompt 固定组合）。
+/// 布局：`b"v100h3rt-prompt-v2:h3:"` + model（request.models.text 相对路径）
+/// + 0x00 + config_digest + 0x00 + prompt 原文 + 0x00 + 逐参考
+/// （[`reference_bytes`]：kind u8 + 视觉素材 grid/frames/has_soundtrack/
+/// content，顺序 = 请求 references 列表序）。前缀中的 `h3` 是模板版本
+/// 标记（Tokenizer::h3 + LabelSpec::default + h3_prompt 固定组合）。
 ///
 /// 不含 seed/steps/output/overwrite 等采样参数。
 pub fn input_fingerprint(
     model: &str,
     config_digest: &[u8],
     prompt: &str,
-    prepared: &PreparedPrompt,
-    audios: usize,
+    parts: &[ReferencePart],
 ) -> u64 {
     let mut data = Vec::new();
     data.extend_from_slice(FORMAT.as_bytes());
@@ -393,15 +516,15 @@ pub fn input_fingerprint(
     data.push(0);
     data.extend_from_slice(prompt.as_bytes());
     data.push(0);
-    for digest in &prepared.digests {
-        data.extend_from_slice(&(digest.grid.height as u32).to_le_bytes());
-        data.extend_from_slice(&(digest.grid.width as u32).to_le_bytes());
-        data.extend_from_slice(&(digest.frames as u32).to_le_bytes());
-        data.push(digest.has_soundtrack as u8);
-        data.extend_from_slice(&digest.content.to_le_bytes());
-    }
-    data.extend_from_slice(&(audios as u64).to_le_bytes());
+    data.extend_from_slice(&reference_bytes(parts));
     fnv1a(&data)
+}
+
+/// 参考素材部分指纹 = `fnv1a(reference_bytes)`（写入 `ref_digest` 元数据；
+/// generate --saved-prompt 侧用它核"参考素材种类/顺序/内容/实际视觉
+/// 预处理输入"是否变化，无需 backend-config）。
+pub fn reference_fingerprint(parts: &[ReferencePart]) -> u64 {
+    fnv1a(&reference_bytes(parts))
 }
 
 /// backend-config `text` 段的规范化摘要（供 input_fingerprint 用）。
@@ -475,6 +598,8 @@ pub struct EncodeReport {
 /// 错误条件：素材 probe/解复用失败（Io/Spec/Shape，带路径）；展示/视觉塔/
 /// prefill 失败（见 `PromptHost`）；后检查失败（Shape/Tensor/Spec）；
 /// 写文件失败（见 `PromptStore::write`）。
+/// `model_id` 为请求 `models.text` 相对路径（指纹分量）；
+/// `config_digest` 为 backend-config `text` 段摘要（见 [`config_digest`]）。
 pub fn encode_to_file(
     request: &GenerateRequest,
     host: &PromptHost,
@@ -571,14 +696,18 @@ pub fn encode_to_file(
     }
 
     // 指纹 + 原子写（覆盖保护见 PromptStore::write）。
-    let input_fingerprint =
-        input_fingerprint(model_id, config_digest, &request.prompt, &prepared, audios);
+    let parts = reference_parts(request, &prepared.digests)?;
+    let input_fingerprint = input_fingerprint(model_id, config_digest, &request.prompt, &parts);
+    let ref_digest = reference_fingerprint(&parts);
     PromptStore::write(
         output,
         &prompt_output.context,
         &prompt_output.tags,
         hidden,
         input_fingerprint,
+        ref_digest,
+        &request.prompt,
+        model_id,
         overwrite,
     )?;
     Ok(EncodeReport {
@@ -589,6 +718,169 @@ pub fn encode_to_file(
         output: output.to_path_buf(),
         elapsed: started.elapsed(),
     })
+}
+
+/// 重算当前请求参考素材的「实际视觉预处理输入」视图（probe + 解复用 +
+/// 展示，不跑视觉塔、不跑 Qwen、不加载任何模型权重）。
+///
+/// 返回请求 references 的顺序化视图（[`reference_parts`]）：视觉摘要按
+/// 视觉参考出现序挂载（视觉塔实际输入顺序），音频仅保留种类与位置。
+/// 无视觉参考时不触碰工具链。
+///
+/// 错误条件：素材 probe/解复用/展示失败（与 encode-prompt 前置一致，
+/// 带路径）；摘要数量与视觉参考数不符（Shape）。
+pub fn reference_evidence(
+    request: &GenerateRequest,
+    tool: &FfmpegTool,
+) -> Result<Vec<ReferencePart>> {
+    // 条件计划（probe 素材 → 画布/帧数）。
+    let (visual_plans, audio_plans) = plan_prompt_conditions(request, tool)?;
+    if visual_plans.is_empty() {
+        return reference_parts(request, &[]);
+    }
+    let temp = TempDir::new()?;
+    // 逐视觉计划解复用（raw 临时文件放本目录，RAII 退出即删）。
+    let mut pixel_buffers: Vec<Vec<Vec<f32>>> = Vec::with_capacity(visual_plans.len());
+    for (index, plan) in visual_plans.iter().enumerate() {
+        let out = temp.path.join(format!("frame{index}.raw"));
+        let frames = demux_video_frames(tool, plan, &out)?;
+        let _ = std::fs::remove_file(&out);
+        pixel_buffers.push(frames);
+    }
+    // 组装输入视图（静图 → 视频，顺序与 run_prompt 一致）。
+    let mut picture_inputs: Vec<PictureInput> = Vec::new();
+    let mut video_inputs: Vec<VideoInput> = Vec::new();
+    let mut clip_slices: Vec<Vec<&[f32]>> = Vec::new();
+    for (index, plan) in visual_plans.iter().enumerate() {
+        if plan.frames > 1 {
+            let frames = &pixel_buffers[index];
+            clip_slices.push(frames.iter().map(|frame| frame.as_slice()).collect());
+        }
+    }
+    let mut clip_index = 0;
+    for (index, plan) in visual_plans.iter().enumerate() {
+        let frames = &pixel_buffers[index];
+        if plan.frames == 1 {
+            picture_inputs.push(PictureInput {
+                width: plan.canvas.0,
+                height: plan.canvas.1,
+                pixels: &frames[0],
+                frame_index: 0,
+            });
+        } else {
+            let slices = &clip_slices[clip_index];
+            clip_index += 1;
+            video_inputs.push(VideoInput {
+                width: plan.canvas.0,
+                height: plan.canvas.1,
+                frames: slices,
+                has_soundtrack: audio_plans.iter().any(|plan| plan.slot == Some(index)),
+            });
+        }
+    }
+    let audios = audio_plans
+        .iter()
+        .filter(|plan| plan.slot.is_none())
+        .count();
+    let job = PromptJob {
+        prompt: &request.prompt,
+        pictures: &picture_inputs,
+        videos: &video_inputs,
+        audios,
+    };
+    // 摘要走展示预处理（无视觉塔、无 Qwen）。
+    let digests = reference_digests(&job, &request.references)?;
+    reference_parts(request, &digests)
+}
+
+/// `generate --saved-prompt` 的加载 + 校验入口（在任何 GPU/VAE 资源
+/// 初始化之前调用；错误退出码由 CLI 映射为 1）。
+///
+/// 校验顺序：
+/// 1. 文件可读 + 结构校验（format/dtype/shape/长度/有限值/L>0）与
+///    `E == text_dim`（当前 DiT 头推导，见 [`PromptStore::load`]）；
+/// 2. 含视觉参考时 tags 不能全为 Text（与 Prompt 后检查一致）；
+/// 3. input_fingerprint 逐分量重核（提示词文本、文本模型、参考素材
+///    顺序/内容/实际视觉预处理输入）；任一不符拒绝并给出分量级诊断；
+/// 4. `config_digest` 为 Some（调用方带 `--backend-config`）时再核
+///    input_fingerprint 全值（覆盖文本配置段）。
+/// seed/steps/output/overwrite/video-only/save-wav/save-latent/budget/
+/// window 不在指纹内，允许变化。
+///
+/// 错误：文件/结构错误带提示词文件路径（见 `load`）；分量不符报 Spec，
+/// 带提示词文件路径与具体分量（附「请重新 encode-prompt」指引）。
+pub fn load_for_request(
+    path: &Path,
+    request: &GenerateRequest,
+    text_dim: usize,
+    tool: &FfmpegTool,
+    config_digest: Option<&[u8]>,
+) -> Result<PromptStore> {
+    let store = PromptStore::load(path, Some(text_dim))?;
+    let path_text = path.display().to_string();
+    // 含视觉参考时标签不能全为文本（视觉占位必须为 Vision）。
+    if request.has_visual() && store.tags.iter().all(|tag| *tag == Tag::Text) {
+        return Err(Error::spec(format!(
+            "含视觉参考时标签不能全为 Text（L={}；视觉占位必须为 Vision）；请重新 encode-prompt",
+            store.token_count
+        ))
+        .with_path(path_text));
+    }
+    if store.prompt_text != request.prompt {
+        return Err(Error::spec(format!(
+            "提示词文本已变化：文件 {stored:?} ≠ 请求 {current:?}；请重新 encode-prompt",
+            stored = store.prompt_text,
+            current = request.prompt
+        ))
+        .with_path(path_text));
+    }
+    if store.text_model != request.models.text {
+        return Err(Error::spec(format!(
+            "文本模型已变化：文件 {} ≠ 请求 models.text {}；请重新 encode-prompt",
+            store.text_model, request.models.text
+        ))
+        .with_path(path_text));
+    }
+    let parts = reference_evidence(request, tool)?;
+    let ref_digest = reference_fingerprint(&parts);
+    if ref_digest != store.ref_digest {
+        return Err(Error::spec(format!(
+            "参考素材已变化（顺序/内容/实际视觉预处理输入）：ref_digest {:016x} ≠ 重算 {:016x}；请重新 encode-prompt",
+            store.ref_digest, ref_digest
+        ))
+        .with_path(path_text));
+    }
+    if let Some(config) = config_digest {
+        let fingerprint = input_fingerprint(&request.models.text, config, &request.prompt, &parts);
+        if fingerprint != store.input_fingerprint {
+            return Err(Error::spec(format!(
+                "input_fingerprint 全值不符（文本配置段已变化）：文件 {:016x} ≠ 重算 {:016x}；请重新 encode-prompt",
+                store.input_fingerprint, fingerprint
+            ))
+            .with_path(path_text));
+        }
+    }
+    Ok(store)
+}
+
+/// JSON 字符串转义（`__metadata__` 值嵌入手工拼装的头部；
+/// 与 `crate::json` 的转义解析对齐）。
+fn json_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// 解复用临时目录（RAII：退出即删）。
@@ -712,6 +1004,15 @@ mod tests {
         if omit != "input_fingerprint" {
             meta.push("\"input_fingerprint\":\"123\"".to_owned());
         }
+        if omit != PROMPT_TEXT_KEY {
+            meta.push(format!("\"{PROMPT_TEXT_KEY}\":\"a cat\""));
+        }
+        if omit != TEXT_MODEL_KEY {
+            meta.push(format!("\"{TEXT_MODEL_KEY}\":\"text.safetensors\""));
+        }
+        if omit != REF_DIGEST_KEY {
+            meta.push(format!("\"{REF_DIGEST_KEY}\":\"42\""));
+        }
         format!(
             "{{{},\"__metadata__\":{{{} }}}}",
             tensors.join(","),
@@ -725,13 +1026,27 @@ mod tests {
         let path = dir.path.join("prompt.safetensors");
         let context: Vec<f32> = (0..12).map(|i| i as f32 * 0.5).collect();
         let tags = [Tag::Vision, Tag::Text, Tag::Audio];
-        PromptStore::write(&path, &context, &tags, 4, 0xDEAD_BEEF, false).unwrap();
+        PromptStore::write(
+            &path,
+            &context,
+            &tags,
+            4,
+            0xDEAD_BEEF,
+            0x1234,
+            "a \"cat\" with \\ newline\n中文",
+            "text/qwen.safetensors",
+            false,
+        )
+        .unwrap();
         let store = PromptStore::load(&path, Some(4)).unwrap();
         assert_eq!(store.context, context);
         assert_eq!(store.tags, tags);
         assert_eq!(store.hidden, 4);
         assert_eq!(store.token_count, 3);
         assert_eq!(store.input_fingerprint, 0xDEAD_BEEF);
+        assert_eq!(store.ref_digest, 0x1234);
+        assert_eq!(store.prompt_text, "a \"cat\" with \\ newline\n中文");
+        assert_eq!(store.text_model, "text/qwen.safetensors");
         let index = Index::open(&path).unwrap();
         assert_eq!(
             index
@@ -747,7 +1062,8 @@ mod tests {
     #[test]
     fn load_rejects_wrong_format() {
         let dir = temp("format");
-        let header = standard_header("F32", 4, &[1, 2, 1], &[2], "v100h3rt-prompt-v2", "", false);
+        // v1 旧格式同样拒绝（元数据缺 prompt_text/text_model/ref_digest）。
+        let header = standard_header("F32", 4, &[1, 2, 1], &[2], "v100h3rt-prompt-v1", "", false);
         let path = raw_file(
             &dir,
             "p.safetensors",
@@ -763,10 +1079,59 @@ mod tests {
     }
 
     #[test]
+    fn load_rejects_tag_length_mismatch() {
+        // context [1, 2, 1]（L=2）但 tags 形状 [3]（长度 ≠ L）。
+        let dir = temp("taglen");
+        let header = standard_header("F32", 4, &[1, 2, 1], &[3], FORMAT, "", false);
+        let path = raw_file(
+            &dir,
+            "p.safetensors",
+            &header,
+            file_data(&[1.0, 1.0, 1.0, 1.0], &[1, 1, 1], false),
+        );
+        let err = PromptStore::load(&path, Some(1)).unwrap_err();
+        assert_eq!(err.kind(), Kind::Shape);
+        assert_eq!(
+            err.path().map(String::from),
+            Some(path.display().to_string())
+        );
+    }
+
+    #[test]
+    fn load_rejects_missing_prompt_text_metadata() {
+        let dir = temp("prompttext");
+        let header = standard_header("F32", 4, &[1, 2, 1], &[2], FORMAT, PROMPT_TEXT_KEY, false);
+        let path = raw_file(
+            &dir,
+            "p.safetensors",
+            &header,
+            file_data(&[1.0, 1.0], &[1, 1], false),
+        );
+        let err = PromptStore::load(&path, Some(1)).unwrap_err();
+        assert_eq!(err.kind(), Kind::Header);
+        assert!(err.key().is_some_and(|key| key == PROMPT_TEXT_KEY));
+        assert_eq!(
+            err.path().map(String::from),
+            Some(path.display().to_string())
+        );
+    }
+
+    #[test]
     fn load_rejects_truncated_data() {
         let dir = temp("trunc");
         let path = dir.path.join("p.safetensors");
-        PromptStore::write(&path, &[1.0; 8], &[Tag::Text, Tag::Vision], 4, 7, false).unwrap();
+        PromptStore::write(
+            &path,
+            &[1.0; 8],
+            &[Tag::Text, Tag::Vision],
+            4,
+            7,
+            1,
+            "p",
+            "m",
+            false,
+        )
+        .unwrap();
         let bytes = std::fs::read(&path).unwrap();
         std::fs::write(&path, &bytes[..bytes.len() - 5]).unwrap();
         let err = PromptStore::load(&path, Some(4)).unwrap_err();
@@ -911,7 +1276,18 @@ mod tests {
     fn load_rejects_unexpected_hidden() {
         let dir = temp("hidden");
         let path = dir.path.join("p.safetensors");
-        PromptStore::write(&path, &[1.0; 4], &[Tag::Text, Tag::Vision], 2, 9, false).unwrap();
+        PromptStore::write(
+            &path,
+            &[1.0; 4],
+            &[Tag::Text, Tag::Vision],
+            2,
+            9,
+            1,
+            "p",
+            "m",
+            false,
+        )
+        .unwrap();
         let err = PromptStore::load(&path, Some(99)).unwrap_err();
         assert_eq!(err.kind(), Kind::Spec);
         assert_eq!(
@@ -927,13 +1303,14 @@ mod tests {
         let context_a = vec![1.0; 4];
         let context_b = vec![2.0; 4];
         let tags = [Tag::Text, Tag::Vision];
-        PromptStore::write(&path, &context_a, &tags, 2, 1, false).unwrap();
+        PromptStore::write(&path, &context_a, &tags, 2, 1, 1, "p", "m", false).unwrap();
         let bytes_a = std::fs::read(&path).unwrap();
-        let err = PromptStore::write(&path, &context_b, &tags, 2, 2, false).unwrap_err();
+        let err =
+            PromptStore::write(&path, &context_b, &tags, 2, 2, 1, "p", "m", false).unwrap_err();
         assert_eq!(err.kind(), Kind::Io);
         assert!(err.path().is_some());
         assert_eq!(std::fs::read(&path).unwrap(), bytes_a);
-        PromptStore::write(&path, &context_b, &tags, 2, 2, true).unwrap();
+        PromptStore::write(&path, &context_b, &tags, 2, 2, 1, "p", "m", true).unwrap();
         let store = PromptStore::load(&path, Some(2)).unwrap();
         assert_eq!(store.context, context_b);
         assert_eq!(store.input_fingerprint, 2);
@@ -944,7 +1321,8 @@ mod tests {
         let dir = temp("atomic");
         let out = dir.path.join("outdir");
         std::fs::create_dir_all(&out).unwrap();
-        let err = PromptStore::write(&out, &[1.0, 2.0], &[Tag::Text], 2, 3, true).unwrap_err();
+        let err = PromptStore::write(&out, &[1.0, 2.0], &[Tag::Text], 2, 3, 1, "p", "m", true)
+            .unwrap_err();
         assert_eq!(err.kind(), Kind::Io);
         assert!(err.path().is_some());
         assert!(out.is_dir(), "目录须保留");
@@ -957,16 +1335,11 @@ mod tests {
         }
     }
 
-    fn prepared_with_digests() -> PreparedPrompt {
-        PreparedPrompt {
-            ids: vec![1, 2],
-            tags: vec![Tag::Text, Tag::Vision],
-            positions: vec![[0, 0, 0], [1, 0, 0]],
-            block_times: Vec::new(),
-            vision: Vec::new(),
-            deepstack: Vec::new(),
-            digests: vec![
-                MaterialDigest {
+    fn parts_fixture() -> Vec<ReferencePart> {
+        vec![
+            ReferencePart {
+                kind: 0,
+                digest: Some(MaterialDigest {
                     grid: VisionGrid {
                         height: 2,
                         width: 3,
@@ -974,8 +1347,15 @@ mod tests {
                     frames: 1,
                     has_soundtrack: false,
                     content: 0x1111,
-                },
-                MaterialDigest {
+                }),
+            },
+            ReferencePart {
+                kind: 2,
+                digest: None,
+            },
+            ReferencePart {
+                kind: 1,
+                digest: Some(MaterialDigest {
                     grid: VisionGrid {
                         height: 4,
                         width: 5,
@@ -983,41 +1363,77 @@ mod tests {
                     frames: 17,
                     has_soundtrack: true,
                     content: 0x2222,
-                },
-            ],
-            token_count: 2,
-        }
+                }),
+            },
+        ]
     }
 
     #[test]
     fn input_fingerprint_tracks_inputs() {
-        let prepared = prepared_with_digests();
-        let base = input_fingerprint("text/qwen.safetensors", b"cfg", "a cat", &prepared, 1);
+        let parts = parts_fixture();
+        let base = input_fingerprint("text/qwen.safetensors", b"cfg", "a cat", &parts);
         assert_eq!(
             base,
-            input_fingerprint("text/qwen.safetensors", b"cfg", "a cat", &prepared, 1)
+            input_fingerprint("text/qwen.safetensors", b"cfg", "a cat", &parts)
         );
         assert_ne!(
             base,
-            input_fingerprint("text/qwen.safetensors", b"cfg", "another", &prepared, 1)
+            input_fingerprint("text/qwen.safetensors", b"cfg", "another", &parts)
         );
         assert_ne!(
             base,
-            input_fingerprint("text/other.safetensors", b"cfg", "a cat", &prepared, 1)
+            input_fingerprint("text/other.safetensors", b"cfg", "a cat", &parts)
+        );
+        let mut extra_audio = parts.clone();
+        extra_audio.push(ReferencePart {
+            kind: 2,
+            digest: None,
+        });
+        assert_ne!(
+            base,
+            input_fingerprint("text/qwen.safetensors", b"cfg", "a cat", &extra_audio)
         );
         assert_ne!(
             base,
-            input_fingerprint("text/qwen.safetensors", b"cfg", "a cat", &prepared, 2)
+            input_fingerprint("text/qwen.safetensors", b"cfgx", "a cat", &parts)
         );
+        let mut swapped = parts.clone();
+        swapped.swap(0, 1);
         assert_ne!(
             base,
-            input_fingerprint("text/qwen.safetensors", b"cfgx", "a cat", &prepared, 1)
+            input_fingerprint("text/qwen.safetensors", b"cfg", "a cat", &swapped)
         );
-        let mut swapped = prepared.clone();
-        swapped.digests.swap(0, 1);
+    }
+
+    #[test]
+    fn reference_reorder_picture_audio_changes_fingerprint() {
+        // 音频占位标签位置随参考列表序变化 ⇒ 编码结果变化 ⇒ 指纹必须不同
+        //（旧口径仅视觉摘要 + 音频计数，无法区分 [图, 音频] 与 [音频, 图]）。
+        let picture = ReferencePart {
+            kind: 0,
+            digest: Some(MaterialDigest {
+                grid: VisionGrid {
+                    height: 2,
+                    width: 3,
+                },
+                frames: 1,
+                has_soundtrack: false,
+                content: 0x1111,
+            }),
+        };
+        let audio = ReferencePart {
+            kind: 2,
+            digest: None,
+        };
+        let picture_first = vec![picture.clone(), audio.clone()];
+        let audio_first = vec![audio, picture];
         assert_ne!(
-            base,
-            input_fingerprint("text/qwen.safetensors", b"cfg", "a cat", &swapped, 1)
+            reference_fingerprint(&picture_first),
+            reference_fingerprint(&audio_first)
+        );
+        assert_ne!(
+            input_fingerprint("m", b"c", "p", &picture_first),
+            input_fingerprint("m", b"c", "p", &audio_first)
         );
     }
 

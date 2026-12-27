@@ -165,12 +165,50 @@ target/debug/v100h3rt encode-prompt \
 | ----------------------- | ----- | --------- | ----------------------------------------------- |
 | `prompt.context`        | F32   | `[1, L, E]` | Qwen 输出的未归一化 context（行主序 `[L, E]`） |
 | `prompt.tags`           | U8    | `[L]`     | 逐 token 模态标签：0=Vision，1=Text，2=Audio    |
-| `__metadata__.format`   | 字符串 | —         | `v100h3rt-prompt-v1`                            |
+| `__metadata__.format`   | 字符串 | —         | `v100h3rt-prompt-v2`                            |
 | `__metadata__.token_count` / `hidden` / `input_fingerprint` | 字符串 | — | L、E（十进制）与输入指纹（u64 十进制）     |
+| `__metadata__.prompt_text` / `text_model` | 字符串 | — | 提示词原文与文本模型相对路径（与请求 JSON 一致） |
+| `__metadata__.ref_digest` | 字符串 | — | 参考素材部分指纹（u64 十进制；含素材种类/顺序/内容） |
 
-`input_fingerprint` 覆盖提示词文本、文本模型/配置/模板版本与实际送入视觉塔的参考素材内容/顺序/网格；**不含** seed/steps/output/overwrite 等采样参数，可据此判断提示词文件是否与当前请求和配置匹配。
+`input_fingerprint` 覆盖提示词文本、文本模型/配置/模板版本与参考素材种类/顺序/内容及实际视觉预处理输入（`ref_digest` 是其参考素材部分）；**不含** seed/steps/output/overwrite 等采样参数，可据此判断提示词文件是否与当前请求和配置匹配。
 
 写入为原子写（同目录临时文件 + rename），输出已存在时默认拒绝，须 `--overwrite` 才替换。退出码：0 = 成功，1 = 参数/请求/校验失败，2 = 编码（执行）阶段失败。默认构建仅允许 `--host-reference` 调试路径；sm70 构建走 GPU 提示词链路，需 `--backend-config` 并由调用方设置 `CUDA_VISIBLE_DEVICES`（四张互联卡）。
+
+### generate --saved-prompt：复用保存的提示词
+
+`encode-prompt` 之后，用 `generate --saved-prompt <prompt.safetensors>` 完成后续采样、解码与封装：完全跳过 Prompt 阶段——不加载 Qwen、视觉塔或词嵌入，不实例化提示词编码器。请求仍负责参考素材、几何、seed、steps、output 与模型路径；纯文本请求直接进入 Sample，带参考素材时仍按需经 VAE 编码条件 latent（EncodeVideo/EncodeAudio），因为 DiT 采样需要条件 latent。
+
+```sh
+# 第一步：编码并保存提示词（默认构建 --host-reference 调试路径；
+# sm70 构建走 GPU 提示词链路，调用方设置 CUDA_VISIBLE_DEVICES 四卡）
+target/debug/v100h3rt encode-prompt \
+  --catalog-root "$MODEL_DIR" --backend-config <backend-config.json> \
+  --request examples/reference.json --output reference-prompt.safetensors \
+  --host-reference
+
+# 第二步：复用保存的提示词生成（请求形式；默认构建 --host-reference
+# 仍须 --backend-config 声明 VAE 结构，sm70 下则无需）
+target/debug/v100h3rt generate \
+  --request examples/reference.json --catalog-root "$MODEL_DIR" \
+  --saved-prompt reference-prompt.safetensors \
+  --budget 16000000000 --host-reference
+
+# 直接参数形式（sm70 构建）
+target/release/v100h3rt generate \
+  --model-dir "$MODEL_DIR" \
+  --reference-image cat.png --prompt '图中的猫缓慢转头看向窗外，镜头保持固定。' \
+  --width 320 --height 192 --frames 39 --steps 8 --seed 42 \
+  --saved-prompt cat-prompt.safetensors \
+  --budget 16000000000 --video-only --output cat.mp4
+```
+
+生成前在任何 GPU/VAE 资源初始化之前读取并校验提示词文件：文件可读、`format` 版本正确、`context` 为 F32 `[1, L, E]`、`tags` 为 U8 `[L]`、数值有限、`L>0`、`E` 等于当前 DiT 的 `text_dim`；含视觉参考时 tags 不能全为 Text。随后按当前请求重核 `input_fingerprint`：
+
+- 提示词文本、文本模型（`models.text`）或参考素材种类/顺序/内容（实际视觉预处理输入）变化时拒绝复用，报错带提示词文件路径与变化分量；
+- seed、steps、output、`--overwrite`、`--video-only`、`--save-wav`、`--save-latent`、`--budget`、`--window` 等不影响已编码提示词的参数可自由改变；
+- 附带 `--backend-config` 时再核 `input_fingerprint` 全值（文本配置段）。
+
+退出码与 `generate` 一致：0 = 成功，1 = 参数/请求/校验失败（含提示词文件复用拒绝），2 = 执行阶段失败。
 
 ## 分辨率、帧数与显存
 

@@ -106,6 +106,9 @@ use v100h3rt::pipeline::execute::{
     SplitMix64, VideoDecoding, VideoEncoding, init_latents,
 };
 use v100h3rt::pipeline::prompt::{PictureInput, PromptHost, PromptJob};
+use v100h3rt::pipeline::prompt_store::{encode_to_file, load_for_request};
+use v100h3rt::pipeline::window::WindowPlan;
+use v100h3rt::text::Tag;
 use v100h3rt::text::bpe::{IMAGE_PAD, LabelSpec, Tokenizer, h3_prompt};
 use v100h3rt::text::display::PATCH_VALUES;
 use v100h3rt::text::qwen::{EmbedStore, Qwen, QwenConfig, QwenLayerWeights, QwenWeights};
@@ -587,9 +590,11 @@ fn audio_decoder_weights() -> AudioDecoderWeights {
 fn build_executor_config(
     base: &Path,
     dit_path: &Path,
+    prompt_host: Option<PromptHost>,
     hooks: Box<dyn CacheHooks>,
     user_budget_bytes: usize,
     save_latent: Option<PathBuf>,
+    save_wav: bool,
 ) -> ExecutorConfig {
     let (_spec, sampler) = build_sampler(dit_path);
     let audio_samples_per_latent = AudioDecoderConfig::tiny().samples_per_latent();
@@ -609,7 +614,7 @@ fn build_executor_config(
         catalog_root: base.to_path_buf(),
         lora_catalog: PathBuf::from(CATALOG),
         tool: FfmpegTool::default_paths(),
-        prompt_host: build_prompt_host(),
+        prompt_host,
         video_encoder: Some(
             VideoEncoder::new(
                 VideoEncoderConfig::chunk_test(),
@@ -652,7 +657,7 @@ fn build_executor_config(
         resident: zero_budget,
         check_model_files: false,
         save_latent,
-        save_wav: false,
+        save_wav,
         mux_video_capacity: 64,
         mux_pcm_capacity: 16,
     }
@@ -1244,7 +1249,15 @@ fn new_executor(
     save_latent: Option<PathBuf>,
 ) -> Executor {
     let request = GenerateRequest::read(request_path).unwrap();
-    let config = build_executor_config(base, dit, hooks, budget_bytes, save_latent);
+    let config = build_executor_config(
+        base,
+        dit,
+        Some(build_prompt_host()),
+        hooks,
+        budget_bytes,
+        save_latent,
+        false,
+    );
     Executor::new(request, config).unwrap()
 }
 
@@ -1671,7 +1684,15 @@ fn cache_hooks_default_miss_per_run() {
     for _ in 0..2 {
         let (hooks, counts) = CountingHooks::new();
         let request = GenerateRequest::read(&request_path).unwrap();
-        let config = build_executor_config(&base, &dit, Box::new(hooks), 1 << 30, None);
+        let config = build_executor_config(
+            &base,
+            &dit,
+            Some(build_prompt_host()),
+            Box::new(hooks),
+            1 << 30,
+            None,
+            false,
+        );
         let mut executor = Executor::new(request, config).unwrap();
         executor.run().unwrap();
         assert_eq!(
@@ -1766,7 +1787,15 @@ fn cache_hooks_memory_hit_second_run_identical() {
     // 第一次 run：4 个槽位全 miss（Prompt/Context/Refiner + 1 参考图 Latent）。
     let report_a = {
         let request = GenerateRequest::read(&request_path).unwrap();
-        let config = build_executor_config(&base, &dit, Box::new(hooks), 1 << 30, None);
+        let config = build_executor_config(
+            &base,
+            &dit,
+            Some(build_prompt_host()),
+            Box::new(hooks),
+            1 << 30,
+            None,
+            false,
+        );
         let mut executor = Executor::new(request, config).unwrap();
         executor.run().unwrap()
     };
@@ -1779,7 +1808,15 @@ fn cache_hooks_memory_hit_second_run_identical() {
     // 第二次 run（新执行器、共享存储）：4 个槽位全 hit，报告逐位一致。
     let report_b = {
         let request = GenerateRequest::read(&request_path).unwrap();
-        let config = build_executor_config(&base, &dit, Box::new(hooks_second), 1 << 30, None);
+        let config = build_executor_config(
+            &base,
+            &dit,
+            Some(build_prompt_host()),
+            Box::new(hooks_second),
+            1 << 30,
+            None,
+            false,
+        );
         let mut executor = Executor::new(request, config).unwrap();
         executor.run().unwrap()
     };
@@ -2008,8 +2045,15 @@ fn e2e_t2va_video_only() {
     let base = dir("t2va-video-only");
     let (dit, _) = write_dit_model(&base, "dit.safetensors");
     let request = GenerateRequest::read(&write_t2va_request(&base, 77)).unwrap();
-    let mut config =
-        build_executor_config(&base, &dit, Box::new(MissHooks::default()), 1 << 30, None);
+    let mut config = build_executor_config(
+        &base,
+        &dit,
+        Some(build_prompt_host()),
+        Box::new(MissHooks::default()),
+        1 << 30,
+        None,
+        false,
+    );
     config.audio_decoder = None;
     config.video_encoder = None;
     config.audio_encoder = None;
@@ -2034,4 +2078,630 @@ fn e2e_t2va_video_only() {
     assert!(probe.status.success());
     assert_eq!(String::from_utf8(probe.stdout).unwrap().trim(), "video");
     assert!(no_temp_residue(&base));
+}
+
+// ===========================================================================
+// 保存的提示词路径（generate --saved-prompt）
+// ===========================================================================
+
+/// 保存的提示词路径执行器（prompt_host = None；Prompt 阶段整体省略）。
+fn new_saved_executor(
+    base: &Path,
+    dit: &Path,
+    request_path: &Path,
+    hooks: Box<dyn CacheHooks>,
+    budget_bytes: usize,
+    save_latent: Option<PathBuf>,
+    save_wav: bool,
+) -> Executor {
+    let request = GenerateRequest::read(request_path).unwrap();
+    let config = build_executor_config(base, dit, None, hooks, budget_bytes, save_latent, save_wav);
+    Executor::new(request, config).unwrap()
+}
+
+/// 主机参考编码请求并保存提示词文件（config_digest 固定 b"digest"）。
+fn encode_prompt_file(request_path: &Path, out: &Path) -> PathBuf {
+    let request = GenerateRequest::read(request_path).unwrap();
+    encode_to_file(
+        &request,
+        &build_prompt_host(),
+        &FfmpegTool::default_paths(),
+        "text.safetensors",
+        b"digest",
+        out,
+        false,
+    )
+    .unwrap();
+    out.to_path_buf()
+}
+
+/// 报告逐字段对账（排除 stages；保存的提示词路径比直接路径少 Prompt）。
+fn assert_reports_equal_except_stages(
+    a: &v100h3rt::pipeline::execute::GenerateReport,
+    b: &v100h3rt::pipeline::execute::GenerateReport,
+) {
+    assert_eq!(a.mode, b.mode);
+    assert_eq!(a.family, b.family);
+    assert_eq!(a.grid, b.grid);
+    assert_eq!(a.frames_requested, b.frames_requested);
+    assert_eq!(a.frames_actual, b.frames_actual);
+    assert!((a.duration_secs - b.duration_secs).abs() < 1e-12);
+    assert_eq!(a.audio_samples, b.audio_samples);
+    assert_eq!(a.token_total, b.token_total);
+    assert_eq!(a.chunk_choices, b.chunk_choices);
+    assert_eq!(a.sigma_video, b.sigma_video);
+    assert_eq!(a.non_finite_per_step, b.non_finite_per_step);
+    assert_eq!(a.frames_padded, b.frames_padded);
+    assert_eq!(a.samples_padded, b.samples_padded);
+}
+
+#[test]
+fn saved_prompt_stage_sequence_skips_prompt() {
+    let base = dir("saved-stages");
+    let (dit, _map) = write_dit_model(&base, "dit.safetensors");
+    let t2va = write_t2va_request(&base, 1);
+    let pic = write_pic_request(&base, 1);
+    let ref2va = write_ref_request(&base, 1);
+
+    // T2VA：纯文本直接 Sample（无 Encode 阶段、无 Prompt 阶段）。
+    let t2va_executor = new_saved_executor(
+        &base,
+        &dit,
+        &t2va,
+        Box::new(MissHooks::default()),
+        1 << 30,
+        None,
+        false,
+    );
+    assert_eq!(
+        t2va_executor.stages(),
+        &[
+            Stage::Sample,
+            Stage::DecodeVideo,
+            Stage::DecodeAudio,
+            Stage::Mux
+        ]
+    );
+
+    // 单参考图：参考素材仍经 VAE 编码（条件 latent），无 Prompt 阶段。
+    let pic_executor = new_saved_executor(
+        &base,
+        &dit,
+        &pic,
+        Box::new(MissHooks::default()),
+        1 << 30,
+        None,
+        false,
+    );
+    assert_eq!(
+        pic_executor.stages(),
+        &[
+            Stage::EncodeVideo,
+            Stage::Sample,
+            Stage::DecodeVideo,
+            Stage::DecodeAudio,
+            Stage::Mux
+        ]
+    );
+
+    // Ref2VA（图 + 视频带音轨 + 独立音频）：7 阶段去掉 Prompt = 6。
+    let ref_executor = new_saved_executor(
+        &base,
+        &dit,
+        &ref2va,
+        Box::new(MissHooks::default()),
+        1 << 30,
+        None,
+        false,
+    );
+    assert_eq!(
+        ref_executor.stages(),
+        &[
+            Stage::EncodeVideo,
+            Stage::EncodeAudio,
+            Stage::Sample,
+            Stage::DecodeVideo,
+            Stage::DecodeAudio,
+            Stage::Mux
+        ]
+    );
+    assert!(!ref_executor.stages().contains(&Stage::Prompt));
+}
+
+#[test]
+fn saved_prompt_injection_validation() {
+    let base = dir("saved-inject");
+    let (dit, _map) = write_dit_model(&base, "dit.safetensors");
+    let t2va = write_t2va_request(&base, 1);
+    let pic = write_pic_request(&base, 1);
+    let text_dim = 16;
+
+    // context 长度 ≠ L × text_dim → Shape。
+    let mut executor = new_saved_executor(
+        &base,
+        &dit,
+        &t2va,
+        Box::new(MissHooks::default()),
+        1 << 30,
+        None,
+        false,
+    );
+    let error = executor
+        .inject_saved_prompt(vec![0.0; text_dim + 1], vec![Tag::Text])
+        .unwrap_err();
+    assert_eq!(error.kind(), Kind::Shape);
+
+    // L=0 → Shape。
+    let mut executor = new_saved_executor(
+        &base,
+        &dit,
+        &t2va,
+        Box::new(MissHooks::default()),
+        1 << 30,
+        None,
+        false,
+    );
+    let error = executor
+        .inject_saved_prompt(Vec::new(), Vec::new())
+        .unwrap_err();
+    assert_eq!(error.kind(), Kind::Shape);
+
+    // 非有限值 → Tensor。
+    let mut context = vec![0.0; text_dim];
+    context[0] = f32::NAN;
+    let mut executor = new_saved_executor(
+        &base,
+        &dit,
+        &t2va,
+        Box::new(MissHooks::default()),
+        1 << 30,
+        None,
+        false,
+    );
+    let error = executor
+        .inject_saved_prompt(context, vec![Tag::Text])
+        .unwrap_err();
+    assert_eq!(error.kind(), Kind::Tensor);
+
+    // 含视觉参考时 tags 全 Text → Spec（校验先于素材 probe）。
+    let mut executor = new_saved_executor(
+        &base,
+        &dit,
+        &pic,
+        Box::new(MissHooks::default()),
+        1 << 30,
+        None,
+        false,
+    );
+    let error = executor
+        .inject_saved_prompt(vec![0.0; text_dim], vec![Tag::Text])
+        .unwrap_err();
+    assert_eq!(error.kind(), Kind::Spec);
+
+    // 非保存路径（prompt_host = Some）注入 → Spec。
+    let request = GenerateRequest::read(&t2va).unwrap();
+    let config = build_executor_config(
+        &base,
+        &dit,
+        Some(build_prompt_host()),
+        Box::new(MissHooks::default()),
+        1 << 30,
+        None,
+        false,
+    );
+    let mut executor = Executor::new(request, config).unwrap();
+    let error = executor
+        .inject_saved_prompt(vec![0.0; text_dim], vec![Tag::Text])
+        .unwrap_err();
+    assert_eq!(error.kind(), Kind::Spec);
+
+    // 合法注入（T2VA 无素材）：校验 + 条件计划通过。
+    let mut executor = new_saved_executor(
+        &base,
+        &dit,
+        &t2va,
+        Box::new(MissHooks::default()),
+        1 << 30,
+        None,
+        false,
+    );
+    executor
+        .inject_saved_prompt(vec![0.5; text_dim], vec![Tag::Text])
+        .unwrap();
+}
+
+#[test]
+fn saved_prompt_load_for_request_t2va_rechecks() {
+    let base = dir("saved-recheck");
+    let (_dit, _map) = write_dit_model(&base, "dit.safetensors");
+    let request_path = write_t2va_request(&base, 1234);
+    let request = GenerateRequest::read(&request_path).unwrap();
+    let tool = FfmpegTool::default_paths();
+    let prompt_file = encode_prompt_file(&request_path, &base.join("prompt.safetensors"));
+    let text_dim = 16;
+
+    // 同一请求：可复用（不带/带匹配的 config_digest）。
+    let store = load_for_request(&prompt_file, &request, text_dim, &tool, None).unwrap();
+    assert!(store.tags.iter().all(|tag| *tag == Tag::Text));
+    load_for_request(&prompt_file, &request, text_dim, &tool, Some(b"digest")).unwrap();
+
+    // seed/steps/output 变化不影响已编码提示词 → 可复用。
+    let mut changed = request.clone();
+    changed.seed = 4321;
+    changed.steps = 4;
+    changed.output = PathBuf::from("other.mp4");
+    load_for_request(&prompt_file, &changed, text_dim, &tool, None).unwrap();
+
+    // 提示词文本变化 → Spec + 分量诊断 + 提示词文件路径。
+    let mut changed = request.clone();
+    changed.prompt = "另一条完全不同的提示词".to_owned();
+    let error = load_for_request(&prompt_file, &changed, text_dim, &tool, None).unwrap_err();
+    assert_eq!(error.kind(), Kind::Spec);
+    assert!(error.to_string().contains("提示词文本"), "{error}");
+    assert_eq!(
+        error.path().map(String::from),
+        Some(prompt_file.display().to_string())
+    );
+
+    // 文本模型变化 → Spec + 分量诊断 + 路径。
+    let mut changed = request.clone();
+    changed.models.text = "text2.safetensors".to_owned();
+    let error = load_for_request(&prompt_file, &changed, text_dim, &tool, None).unwrap_err();
+    assert_eq!(error.kind(), Kind::Spec);
+    assert!(error.to_string().contains("文本模型"), "{error}");
+    assert_eq!(
+        error.path().map(String::from),
+        Some(prompt_file.display().to_string())
+    );
+
+    // config_digest 变化 → 全值不符（Spec + 路径）。
+    let error =
+        load_for_request(&prompt_file, &request, text_dim, &tool, Some(b"other")).unwrap_err();
+    assert_eq!(error.kind(), Kind::Spec);
+    assert!(error.to_string().contains("input_fingerprint"), "{error}");
+    assert_eq!(
+        error.path().map(String::from),
+        Some(prompt_file.display().to_string())
+    );
+
+    // hidden 与当前 DiT text_dim 不符 → Spec + 路径。
+    let error = load_for_request(&prompt_file, &request, text_dim + 1, &tool, None).unwrap_err();
+    assert_eq!(error.kind(), Kind::Spec);
+    assert_eq!(
+        error.path().map(String::from),
+        Some(prompt_file.display().to_string())
+    );
+}
+
+#[test]
+fn e2e_saved_prompt_matches_direct() {
+    if !ffmpeg_available() {
+        eprintln!("skip: ffmpeg/ffprobe 缺失");
+        return;
+    }
+    // 直接路径（带 Prompt 阶段）。
+    let base_direct = dir("e2e-saved-direct");
+    let (dit_direct, _map) = write_dit_model(&base_direct, "dit.safetensors");
+    let request_direct = write_t2va_request(&base_direct, 1234);
+    let latent_direct = base_direct.join("latent.bin");
+    let report_direct = new_executor(
+        &base_direct,
+        &dit_direct,
+        &request_direct,
+        Box::new(MissHooks::default()),
+        1 << 30,
+        Some(latent_direct.clone()),
+    )
+    .run()
+    .unwrap();
+
+    // 保存路径：encode → 加载重核 → 注入 → 运行。
+    let base_saved = dir("e2e-saved");
+    let (dit_saved, _map) = write_dit_model(&base_saved, "dit.safetensors");
+    let request_saved = write_t2va_request(&base_saved, 1234);
+    let prompt_file = encode_prompt_file(&request_saved, &base_saved.join("prompt.safetensors"));
+    let request = GenerateRequest::read(&request_saved).unwrap();
+    let store = load_for_request(
+        &prompt_file,
+        &request,
+        16,
+        &FfmpegTool::default_paths(),
+        None,
+    )
+    .unwrap();
+    let latent_saved = base_saved.join("latent.bin");
+    let mut executor = new_saved_executor(
+        &base_saved,
+        &dit_saved,
+        &request_saved,
+        Box::new(MissHooks::default()),
+        1 << 30,
+        Some(latent_saved.clone()),
+        false,
+    );
+    executor
+        .inject_saved_prompt(store.context, store.tags)
+        .unwrap();
+    let report_saved = executor.run().unwrap();
+
+    // 同一请求与 seed：两路径 latent 逐位一致，报告除 stages 外逐字段一致。
+    assert_eq!(
+        std::fs::read(&latent_direct).unwrap(),
+        std::fs::read(&latent_saved).unwrap(),
+        "latent 输出须逐位一致"
+    );
+    assert_reports_equal_except_stages(&report_direct, &report_saved);
+    assert_eq!(
+        report_direct.stages,
+        vec![
+            Stage::Prompt,
+            Stage::Sample,
+            Stage::DecodeVideo,
+            Stage::DecodeAudio,
+            Stage::Mux
+        ]
+    );
+    assert_eq!(
+        report_saved.stages,
+        vec![
+            Stage::Sample,
+            Stage::DecodeVideo,
+            Stage::DecodeAudio,
+            Stage::Mux
+        ]
+    );
+    assert!(report_saved.output.is_file());
+    assert!(no_temp_residue(&base_direct));
+    assert!(no_temp_residue(&base_saved));
+
+    // 改变 seed：提示词文件仍可复用（seed 不在指纹内），latent 不同。
+    let request_seed2 = write_t2va_request_named(&base_saved, "t2va-seed2.json", 4321);
+    let request2 = GenerateRequest::read(&request_seed2).unwrap();
+    let store2 = load_for_request(
+        &prompt_file,
+        &request2,
+        16,
+        &FfmpegTool::default_paths(),
+        None,
+    )
+    .unwrap();
+    let latent_seed2 = base_saved.join("latent-seed2.bin");
+    let mut executor2 = new_saved_executor(
+        &base_saved,
+        &dit_saved,
+        &request_seed2,
+        Box::new(MissHooks::default()),
+        1 << 30,
+        Some(latent_seed2.clone()),
+        false,
+    );
+    executor2
+        .inject_saved_prompt(store2.context, store2.tags)
+        .unwrap();
+    executor2.run().unwrap();
+    assert_ne!(
+        std::fs::read(&latent_saved).unwrap(),
+        std::fs::read(&latent_seed2).unwrap(),
+        "不同 seed 的 latent 须不同"
+    );
+}
+
+#[test]
+fn e2e_saved_prompt_reference_materials() {
+    if !ffmpeg_available() {
+        eprintln!("skip: ffmpeg/ffprobe 缺失");
+        return;
+    }
+    let base = dir("e2e-saved-ref");
+    make_ref_media(&base);
+    let (dit, _map) = write_dit_model(&base, "dit.safetensors");
+    let request_path = write_ref_request(&base, 999);
+    let request = GenerateRequest::read(&request_path).unwrap();
+    let tool = FfmpegTool::default_paths();
+    let prompt_file = encode_prompt_file(&request_path, &base.join("prompt.safetensors"));
+
+    // 加载重核通过；视觉参考的标签必须含 Vision。
+    let store = load_for_request(&prompt_file, &request, 16, &tool, None).unwrap();
+    assert!(
+        store.tags.iter().any(|tag| *tag == Tag::Vision),
+        "含视觉参考时标签须含 Vision"
+    );
+
+    // 保存路径运行：6 阶段（无 Prompt）+ 成品存在。
+    let mut executor = new_saved_executor(
+        &base,
+        &dit,
+        &request_path,
+        Box::new(MissHooks::default()),
+        1 << 30,
+        None,
+        false,
+    );
+    executor
+        .inject_saved_prompt(store.context, store.tags)
+        .unwrap();
+    let report = executor.run().unwrap();
+    assert_eq!(report.stages.len(), 6, "Ref2VA 保存路径 6 阶段");
+    assert!(!report.stages.contains(&Stage::Prompt));
+    assert!(report.output.is_file());
+    assert!(no_temp_residue(&base));
+
+    // 素材内容变化（scene.png → 红色）→ 拒绝复用（Spec + 路径）。
+    let args = vec![
+        "-v".to_owned(),
+        "error".to_owned(),
+        "-y".to_owned(),
+        "-f".to_owned(),
+        "lavfi".to_owned(),
+        "-i".to_owned(),
+        "color=c=red:s=32x32:r=24".to_owned(),
+        "-frames:v".to_owned(),
+        "1".to_owned(),
+        base.join("scene.png").display().to_string(),
+    ];
+    tool.run_ffmpeg(&args).unwrap();
+    let error = load_for_request(&prompt_file, &request, 16, &tool, None).unwrap_err();
+    assert_eq!(error.kind(), Kind::Spec);
+    assert!(error.to_string().contains("参考素材"), "{error}");
+    assert_eq!(
+        error.path().map(String::from),
+        Some(prompt_file.display().to_string())
+    );
+
+    // 素材顺序变化（独立音频移到图前）→ 拒绝复用：`<Audio j>` 占位位置
+    // 改变 ⇒ 编码结果改变，旧口径（视觉摘要 + 音频计数）无法区分。
+    let models = models_json().replace("\"models\": ", ", \"models\": ");
+    let body = concat!(
+        "{ \"family\": \"ref2va\", \"prompt\": \"测试提示词。\", \"width\": 32, \"height\": 32, ",
+        "\"frames\": 24, \"seed\": 999",
+    )
+    .to_owned()
+        + &models
+        + ", \"steps\": 2, \"references\": [{\"audio\": \"voice.wav\"}, "
+        + "{\"picture\": \"scene.png\"}, {\"video\": \"motion.mp4\", \"soundtrack\": \"motion.wav\"}], "
+        + "\"output\": \"out-reordered.mp4\" }";
+    let reordered = base.join("ref-reordered.json");
+    std::fs::write(&reordered, body).unwrap();
+    let request_reordered = GenerateRequest::read(&reordered).unwrap();
+    let error = load_for_request(&prompt_file, &request_reordered, 16, &tool, None).unwrap_err();
+    assert_eq!(error.kind(), Kind::Spec);
+    assert!(error.to_string().contains("参考素材"), "{error}");
+    assert_eq!(
+        error.path().map(String::from),
+        Some(prompt_file.display().to_string())
+    );
+}
+
+#[test]
+fn saved_prompt_output_flags_and_windowing() {
+    if !ffmpeg_available() {
+        eprintln!("skip: ffmpeg/ffprobe 缺失");
+        return;
+    }
+    let text_dim = 16;
+
+    // save-latent + save-wav：两文件须存在。
+    let base_wav = dir("e2e-saved-wav");
+    let (dit_wav, _map) = write_dit_model(&base_wav, "dit.safetensors");
+    let request_wav = write_t2va_request(&base_wav, 42);
+    let request = GenerateRequest::read(&request_wav).unwrap();
+    let prompt_file = encode_prompt_file(&request_wav, &base_wav.join("prompt.safetensors"));
+    let store = load_for_request(
+        &prompt_file,
+        &request,
+        text_dim,
+        &FfmpegTool::default_paths(),
+        None,
+    )
+    .unwrap();
+    let latent = base_wav.join("latent.bin");
+    let mut executor = new_saved_executor(
+        &base_wav,
+        &dit_wav,
+        &request_wav,
+        Box::new(MissHooks::default()),
+        1 << 30,
+        Some(latent.clone()),
+        true,
+    );
+    executor
+        .inject_saved_prompt(store.context, store.tags)
+        .unwrap();
+    let report = executor.run().unwrap();
+    assert!(latent.is_file(), "save-latent 文件须存在");
+    assert!(
+        report
+            .wav_output
+            .as_ref()
+            .is_some_and(|path| path.is_file()),
+        "save-wav 文件须存在"
+    );
+    assert!(report.audio_samples > 0, "带音轨运行须产出 PCM 样本");
+    assert!(no_temp_residue(&base_wav));
+
+    // video-only：无 DecodeAudio、无音频样本、成品无音轨。
+    let base_video = dir("e2e-saved-video-only");
+    let (dit_video, _map) = write_dit_model(&base_video, "dit.safetensors");
+    let request_video = write_t2va_request(&base_video, 42);
+    let request = GenerateRequest::read(&request_video).unwrap();
+    let prompt_file = encode_prompt_file(&request_video, &base_video.join("prompt.safetensors"));
+    let store = load_for_request(
+        &prompt_file,
+        &request,
+        text_dim,
+        &FfmpegTool::default_paths(),
+        None,
+    )
+    .unwrap();
+    let mut executor = new_saved_executor(
+        &base_video,
+        &dit_video,
+        &request_video,
+        Box::new(MissHooks::default()),
+        1 << 30,
+        None,
+        false,
+    );
+    executor
+        .inject_saved_prompt(store.context, store.tags)
+        .unwrap();
+    executor.video_only(false);
+    let report = executor.run().unwrap();
+    assert!(!report.stages.contains(&Stage::DecodeAudio));
+    assert_eq!(report.audio_samples, 0);
+    assert_eq!(report.frames_actual, 39);
+    let probe = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&report.output)
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    assert_eq!(String::from_utf8(probe.stdout).unwrap().trim(), "video");
+    assert!(no_temp_residue(&base_video));
+
+    // 分窗（--window 等价）：多窗保存路径运行完成，窗汇总非空。
+    let base_window = dir("e2e-saved-window");
+    let (dit_window, _map) = write_dit_model(&base_window, "dit.safetensors");
+    let request_window = write_t2va_request(&base_window, 42);
+    let request = GenerateRequest::read(&request_window).unwrap();
+    let prompt_file = encode_prompt_file(&request_window, &base_window.join("prompt.safetensors"));
+    let store = load_for_request(
+        &prompt_file,
+        &request,
+        text_dim,
+        &FfmpegTool::default_paths(),
+        None,
+    )
+    .unwrap();
+    let plan = WindowPlan::build(request.grid, 2, 2, 7, 2).unwrap();
+    let mut executor = new_saved_executor(
+        &base_window,
+        &dit_window,
+        &request_window,
+        Box::new(MissHooks::default()),
+        1 << 30,
+        None,
+        false,
+    )
+    .with_windowing(plan)
+    .unwrap();
+    executor
+        .inject_saved_prompt(store.context, store.tags)
+        .unwrap();
+    let report = executor.run().unwrap();
+    assert!(!report.stages.contains(&Stage::Prompt));
+    assert_eq!(
+        report.window_summaries.len(),
+        2,
+        "T_v=12 / 窗 7 + 重叠 2 = 2 窗"
+    );
+    assert!(report.output.is_file());
+    assert!(no_temp_residue(&base_window));
 }

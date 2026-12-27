@@ -757,3 +757,89 @@ fn encode_prompt_host_reference_end_to_end() {
     ]);
     assert_eq!(code, 0, "stderr={stderr}");
 }
+
+// ---------------- generate --saved-prompt ----------------
+
+#[test]
+fn saved_prompt_is_documented_in_help() {
+    let (code, _stdout, help) = run_cli(&["--help"]);
+    assert_eq!(code, 0);
+    assert!(
+        help.contains("--saved-prompt"),
+        "help 缺 --saved-prompt: {help}"
+    );
+    assert!(
+        help.contains("encode-prompt"),
+        "help 缺 encode-prompt: {help}"
+    );
+}
+
+/// 两种模式都接受 --saved-prompt；提示词文件在任何执行器/GPU 资源之前
+/// 校验（DiT 头不可读 → 退出 1，而非"未知参数"或 sm70 门禁退出 2）。
+#[test]
+fn saved_prompt_accepted_in_both_modes_and_rejected_before_execution() {
+    // 直接参数模式。
+    let dir = TempDir::new("saved-direct");
+    touch_model_tree(&dir.0);
+    let prompt_file = dir.0.join("prompt.safetensors");
+    std::fs::write(&prompt_file, b"stub").unwrap();
+    let (code, _stdout, stderr) = run_cli(&[
+        "generate",
+        "--model-dir",
+        dir.0.to_str().unwrap(),
+        "--prompt",
+        "a cat",
+        "--output",
+        dir.0.join("out.mp4").to_str().unwrap(),
+        "--saved-prompt",
+        prompt_file.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "stderr={stderr}");
+    assert!(!stderr.contains("未知参数"), "stderr={stderr}");
+    assert!(
+        stderr.contains("打开 DiT 权重失败"),
+        "DiT 头须在执行器构造前校验失败: {stderr}"
+    );
+
+    // 请求模式。
+    let dir = TempDir::new("saved-request");
+    touch_model_tree(&dir.0);
+    let prompt_file = dir.0.join("prompt.safetensors");
+    std::fs::write(&prompt_file, b"stub").unwrap();
+    let request = dir.0.join("req.json");
+    std::fs::write(
+        &request,
+        r#"{
+      "family": "ref2va",
+      "prompt": "a cat",
+      "width": 32,
+      "height": 32,
+      "frames": 24,
+      "seed": 1,
+      "steps": 2,
+      "models": {
+        "dit": "diffusion_models/minimax_h3_ref2va_pruned_bf16.safetensors",
+        "text": "text_encoders/qwen3vl_32b_minimax_h3_int4_convrot.safetensors",
+        "video_vae": "vae/minimax_h3_video_vae_fp16.safetensors",
+        "audio_vae": "vae/minimax_h3_audio_vae_fp32.safetensors"
+      },
+      "output": "out.mp4"
+    }"#,
+    )
+    .unwrap();
+    let (code, _stdout, stderr) = run_cli(&[
+        "generate",
+        "--request",
+        request.to_str().unwrap(),
+        "--catalog-root",
+        dir.0.to_str().unwrap(),
+        "--saved-prompt",
+        prompt_file.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "stderr={stderr}");
+    assert!(!stderr.contains("未知参数"), "stderr={stderr}");
+    assert!(
+        stderr.contains("打开 DiT 权重失败"),
+        "DiT 头须在执行器构造前校验失败: {stderr}"
+    );
+}
