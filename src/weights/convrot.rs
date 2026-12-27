@@ -1,7 +1,7 @@
 //! ConvRot 源格式分块解包、旋转还原与 FP16 转换。
 //!
-//! 对应 v100 目标机 1/4 号（INT8 `int8_tensorwise`，convrot=true，
-//! catalog/v100.json）与 11 号（INT4 `convrot_w4a4`）权重（catalog/v100.json）
+//! 对应 v100 目标机 3 号（INT8 `int8_tensorwise`，convrot=true，
+//! catalog/v100.json）与 7 号（INT4 `convrot_w4a4`）权重（catalog/v100.json）
 //! I8 权重容器（INT4 每字节两个 4-bit 值）+ F32 `weight_scale`（逐行或
 //! 逐 256 组）+ U8 `comfy_quant` 描述。
 //!
@@ -28,7 +28,7 @@
 //! 范围/非有限检查与 `load::f32_to_f16_bits` 转 FP16。$H$ 对称正交
 //! （自逆），故还原与推理侧旋转方向无关。
 //!
-//! 清单 11 号已对照 comfy_kitchen 解包和反量化实现：低 nibble 在先，
+//! 清单 7 号已对照 comfy_kitchen 解包和反量化实现：低 nibble 在先，
 //! 四位二补码，逐行缩放。仅显式登记的布局用于实文件，见 依赖约定。
 //!
 //! 分块语义：组宽 256 不可跨读，CopyOp 源区间按整组对齐读入（起点下
@@ -71,7 +71,7 @@ pub enum Int4Code {
 
 /// INT4 容器布局（nibble 顺序 × 符号解释，共四种候选）。
 ///
-/// 登记文件（11 号，catalog/v100.json）的实际排列未对照源实现：
+/// 登记文件（7 号，catalog/v100.json）的实际排列未对照源实现：
 /// [`Int4Layout::registered_verified`] 当前恒为 false。
 /// 显式携带布局调用 [`restore_int4`] / 装载入口即表示调用方已核验该
 /// 布局（对照源实现或实测输出）；测试用合成文件 + 已知布局。
@@ -109,7 +109,7 @@ impl Int4Layout {
         ]
     }
 
-    /// 登记文件（11 号）是否已核验本布局：当前恒为 false
+    /// 登记文件（7 号）是否已核验本布局：当前恒为 false
     /// 需对照服务器 comfy 源实现与实测输出后改登记）。
     pub fn registered_verified(self) -> bool {
         Self::registered_layout() == Some(self)
@@ -117,7 +117,7 @@ impl Int4Layout {
 }
 
 impl Int4Layout {
-    /// 清单 11 号：对照 comfy_kitchen 的 _unpack_int4_row_major 全 256 字节码，
+    /// 清单 7 号：对照 comfy_kitchen 的 _unpack_int4_row_major 全 256 字节码，
     /// 元素顺序低半字节优先，各自二补码；旋转为逐行归一化 H256。
     pub fn registered_layout() -> Option<Self> {
         Some(Self::LOW_FIRST_TWOS)
@@ -620,7 +620,7 @@ pub fn restore_int8(
 ///
 /// 形状/布局：`container` 为 I8 容器字节（每字节 2 个 4-bit 值，行主序，
 /// 元素数 rows×cols 的容器 = rows×cols/2 字节）；`scale` 为 F32 逐行或
-/// 逐组；`layout` 为显式布局（见 [`Int4Layout`]，11 号登记文件须核验）。
+/// 逐组；`layout` 为显式布局（见 [`Int4Layout`]，7 号登记文件须核验）。
 /// 单位：字节/元素。
 /// 所有权：输出为新建 [`DecodedF16`]（行主序，长度 rows×cols）。
 /// 错误条件（Tensor，带张量名）：同 [`restore_int8`]；容器长度不符；

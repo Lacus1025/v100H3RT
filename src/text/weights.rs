@@ -4,7 +4,7 @@
 //! 校验，再按张量区间读数据区并解码为 f32（行主序）。词嵌入经
 //! [EmbedStore] 按行段取用，不整份复制进设备。
 //!
-//! INT4 ConvRot（11 号真实文件）是登记缺口：I8 容器两份四位值、组宽 256、
+//! INT4 ConvRot（7 号真实文件）是登记缺口：I8 容器两份四位值、组宽 256、
 //! scale 与旋转基底的还原依赖量化解包与服务器源码对照
 //! 符号、旋转方向均「待对照」）。[WeightSource::Int4ConvRot] 装载一律
 //! 返回「未接通」错误，禁止伪造数值。
@@ -27,7 +27,7 @@ pub enum WeightSource {
     Bf16(PathBuf),
     /// FP16 safetensors。
     Fp16(PathBuf),
-    /// INT4 ConvRot（11 号真实文件）。未接通：依赖量化解包与
+    /// INT4 ConvRot（7 号真实文件）。未接通：依赖量化解包与
     /// 源实现对照；装载返回「未接通」错误。
     Int4ConvRot(PathBuf),
 }
@@ -225,7 +225,7 @@ pub(crate) fn take(
 }
 
 /// 装载 Qwen 语言层权重（不含词嵌入）。
-/// 键名按 catalog 11 号 schema；FP16/BF16 源用逻辑形状
+/// 键名按 catalog 7 号 schema；FP16/BF16 源用逻辑形状
 /// （INT4 源的物理形状是逻辑的一半，走 Int4ConvRot 缺口）。
 pub fn load_qwen(path: &Path, source: WeightSource, config: &QwenConfig) -> Result<QwenWeights> {
     if let Some(error) = source.unwired() {
@@ -328,7 +328,7 @@ pub fn load_embeddings(
     EmbedStore::new(data, vocab, hidden)
 }
 
-/// 装载视觉塔权重（键名按 catalog 11 号 schema）。
+/// 装载视觉塔权重（键名按 catalog 7 号 schema）。
 pub fn load_vision(
     path: &Path,
     source: WeightSource,

@@ -67,7 +67,6 @@ fn video_demux_args_pin_video() {
         height: 768,
         max_frames: 124,
         still: false,
-        cover: false,
     };
     assert_eq!(
         plan.args(),
@@ -102,7 +101,6 @@ fn video_demux_args_pin_video_unlimited() {
         height: 64,
         max_frames: 0,
         still: false,
-        cover: false,
     };
     assert_eq!(
         plan.args(),
@@ -125,7 +123,7 @@ fn video_demux_args_pin_video_unlimited() {
 
 #[test]
 fn video_demux_args_pin_still_stretch() {
-    // 静图（首帧/参考）：单帧、直接拉伸、无 fps 重采样。
+    // 静图（参考图）：单帧、直接拉伸、无 fps 重采样。
     let plan = VideoDemux {
         input: PathBuf::from("media/start.png"),
         out: PathBuf::from("/tmp/out.raw"),
@@ -133,7 +131,6 @@ fn video_demux_args_pin_still_stretch() {
         height: 768,
         max_frames: 1,
         still: true,
-        cover: false,
     };
     assert_eq!(
         plan.args(),
@@ -147,39 +144,6 @@ fn video_demux_args_pin_still_stretch() {
             "1",
             "-vf",
             "scale=1344x768:flags=bicubic",
-            "-pix_fmt",
-            "rgb24",
-            "-f",
-            "rawvideo",
-            "/tmp/out.raw",
-        ]
-    );
-}
-
-#[test]
-fn video_demux_args_pin_still_cover() {
-    // 静图（尾帧）：等比覆盖 + 居中裁切。
-    let plan = VideoDemux {
-        input: PathBuf::from("media/end.png"),
-        out: PathBuf::from("/tmp/out.raw"),
-        width: 1344,
-        height: 768,
-        max_frames: 1,
-        still: true,
-        cover: true,
-    };
-    assert_eq!(
-        plan.args(),
-        vec![
-            "-v",
-            "error",
-            "-y",
-            "-i",
-            "media/end.png",
-            "-frames:v",
-            "1",
-            "-vf",
-            "scale=1344x768:force_original_aspect_ratio=increase:flags=bicubic,crop=1344:768",
             "-pix_fmt",
             "rgb24",
             "-f",
@@ -627,12 +591,11 @@ fn e2e_demux_video_and_audio() {
         height: 32,
         max_frames: 12,
         still: false,
-        cover: false,
     };
     tool.run_ffmpeg(&video.args()).unwrap();
     let bytes = std::fs::read(&video_out).unwrap();
     assert_eq!(bytes.len(), 12 * 32 * 32 * 3);
-    // 静图解复用：单帧（cover 居中裁切）。
+    // 静图解复用：单帧（拉伸到画布）。
     let still_out = dir.join("still.raw");
     let still = VideoDemux {
         input: fixture.clone(),
@@ -641,7 +604,6 @@ fn e2e_demux_video_and_audio() {
         height: 16,
         max_frames: 1,
         still: true,
-        cover: true,
     };
     tool.run_ffmpeg(&still.args()).unwrap();
     assert_eq!(std::fs::read(&still_out).unwrap().len(), 16 * 16 * 3);

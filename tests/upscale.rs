@@ -1,4 +1,4 @@
-//! 3D latent upscaler 的集成测试：catalog 6 号 schema 对照
+//! 3D latent upscaler 的集成测试：catalog 5 号 schema 对照
 //! （322 张量逐形状核对，只读不加载数值）、3× 上采样形状固定值
 //! f32 主机参考 vs f64 朴素参考 rel-L2 固定死、网格映射固定值。
 
@@ -42,7 +42,7 @@ fn exact_f16(x: f32) -> u16 {
     sign + ((f16_exp as u16) << 10) + (((bits & 0x7F_FFFF) >> 13) as u16)
 }
 
-/// catalog 6 号 schema 展开为 322 个具体张量（键 = 模式 + 层号）。
+/// catalog 5 号 schema 展开为 322 个具体张量（键 = 模式 + 层号）。
 ///
 /// 展开规则（按 catalog 模式与计数）：
 /// - 无 `#`：单例；
@@ -139,13 +139,13 @@ fn split_spec(spec: &str) -> (DType, Vec<usize>) {
     (dtype, dims)
 }
 
-/// 常量表必须与 catalog/v100.json 6 号逐条一致
+/// 常量表必须与 catalog/v100.json 5 号逐条一致
 /// 全 F16、数据字节 690,560,432、文件字节 690,592,672）。
 #[test]
 fn upscaler_catalog_matches_v100_json() {
     let data = v100h3rt::json::parse(&std::fs::read_to_string(CATALOG).unwrap()).unwrap();
     let files = data.get("files").and_then(Value::as_array).unwrap();
-    let entry = &files[5];
+    let entry = &files[4];
     assert_eq!(
         entry.get("path").and_then(Value::as_str),
         Some("latent_upscale_models/minimax_h3_latent_upscaler_3d_fp16.safetensors")
@@ -156,7 +156,7 @@ fn upscaler_catalog_matches_v100_json() {
     );
     assert_eq!(entry.get("tensor_count").and_then(Value::as_u64), Some(322));
     let dtypes = entry.get("dtypes").and_then(Value::as_object).unwrap();
-    assert_eq!(dtypes.len(), 1, "6 号只有一种精度");
+    assert_eq!(dtypes.len(), 1, "5 号只有一种精度");
     assert_eq!(
         dtypes
             .iter()
@@ -210,7 +210,7 @@ fn upscaler_catalog_matches_v100_json() {
     );
 }
 
-/// 稀疏 6 号文件（真实头长 + 658 MiB 零数据区）。
+/// 稀疏 5 号文件（真实头长 + 658 MiB 零数据区）。
 fn upscaler_sparse_dir(name: &str, tensors: &[Tensor]) -> PathBuf {
     let base = dir(name);
     let (header, data_length) = emit_header(tensors);
@@ -218,7 +218,7 @@ fn upscaler_sparse_dir(name: &str, tensors: &[Tensor]) -> PathBuf {
     base
 }
 
-/// 真实 6 号 schema 的形状校验（322 张量逐形状核对，只读不加载数值）。
+/// 真实 5 号 schema 的形状校验（322 张量逐形状核对，只读不加载数值）。
 #[test]
 fn catalog_shapes_validate_expanded_index() {
     let tensors = expand_upscaler();

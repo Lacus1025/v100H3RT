@@ -2,7 +2,7 @@
 //!
 //! 全部为真实计算：合成 tiny/chunk_test 权重走完整前向，固定值来自
 //! 结构公式与 mmh3 参考实现的移植对照
-//! 出处：mmh3 `crates/mmh3-core/src/vae.rs` 测试）。不读真实 12/13 号
+//! 出处：mmh3 `crates/mmh3-core/src/vae.rs` 测试）。不读真实 8/9 号
 //! 权重（不可读，见报告缺口）。
 
 mod common;
@@ -2185,7 +2185,7 @@ fn video_tp4_encoder_decoder_matches_single() {
 
 #[cfg(feature = "sm70")]
 #[test]
-#[ignore = "需要 H3RT_VIDEO_VAE 指向 13 号权重和四张 NVLink 卡"]
+#[ignore = "需要 H3RT_VIDEO_VAE 指向 9 号权重和四张 NVLink 卡"]
 fn video_tp4_real_encoder() {
     use v100h3rt::vae::gpu::video_encode::VideoEncoderGpu;
     assert_eq!(

@@ -1,6 +1,6 @@
 //! 视觉塔主机参考。
 //!
-//! 结构按 catalog/v100.json 11 号 schema：
+//! 结构按 catalog/v100.json 7 号 schema：
 //! - patch 卷积 `visual.patch_embed.proj` `[1152, 3, 2, 16, 16]` + bias：
 //!   每个 2 帧 × 16×16 patch（值序 (通道, 帧, 行, 列)，[−1, 1]）线性映射为
 //!   1152 维嵌入，再叠加按 (行, 列) 从 48×48 学习表双线性插值的位置嵌入
@@ -34,7 +34,7 @@
 use crate::error::{Error, Result};
 use crate::text::display::{PATCH_VALUES, PatchMeta, VisionGrid};
 
-/// 真实结构（catalog 11 号）：视觉宽、语言宽、层数。
+/// 真实结构（catalog 7 号）：视觉宽、语言宽、层数。
 pub const REAL_HIDDEN: usize = 1152;
 pub const REAL_OUT_DIM: usize = 5120;
 pub const REAL_LAYERS: usize = 27;
@@ -68,7 +68,7 @@ pub struct VisionConfig {
 }
 
 impl VisionConfig {
-    /// catalog 11 号推导的真实结构；DeepStack 源层号缺口（None）。
+    /// catalog 7 号推导的真实结构；DeepStack 源层号缺口（None）。
     pub fn catalog() -> Self {
         Self {
             hidden: REAL_HIDDEN,

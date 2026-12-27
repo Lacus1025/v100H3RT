@@ -295,7 +295,7 @@ impl ConditionSegment {
 }
 
 /// 一个关键帧加入序列的内容：视频行落在目标 latent 网格上，时间锚定
-/// 目标时间轴的 `frame_index` 像素帧（FL2VA 绑第 0 帧与最后一帧）。
+/// 目标时间轴的 `frame_index` 像素帧。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeyframeShape {
     /// 关键帧首帧对齐的目标像素帧号。

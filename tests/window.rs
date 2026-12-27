@@ -591,7 +591,7 @@ fn models_json() -> String {
 fn write_t2va_request(base: &Path, name: &str, seed: u64) -> PathBuf {
     let models = models_json().replace("\"models\": ", ", \"models\": ");
     let body = concat!(
-        "{ \"family\": \"fl2va\", \"prompt\": \"测试提示词。\", \"width\": 32, \"height\": 32, ",
+        "{ \"family\": \"ref2va\", \"prompt\": \"测试提示词。\", \"width\": 32, \"height\": 32, ",
         "\"frames\": 24, \"seed\": "
     )
     .to_owned()

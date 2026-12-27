@@ -16,10 +16,9 @@ pub mod gpu;
 pub mod prompt;
 pub mod window;
 
-/// 两个实际可见的底模家族。纯文本为不带关键帧的 FL 请求。
+/// 唯一底模家族；纯文本生成即不带 references 的 Ref2VA 请求（T2VA 模式）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
-    Fl2va,
     Ref2va,
 }
 
@@ -109,7 +108,7 @@ impl Grid {
         (frames * 5 + 1) / 3
     }
 
-    /// 参考 token 总数由素材预处理给出，包含条件音轨及关键帧。
+    /// 参考 token 总数由素材预处理给出，包含条件音轨。
     pub fn packed_tokens(&self, text: usize, conditions: usize) -> Result<i32> {
         self.audio_t
             .checked_mul(2)

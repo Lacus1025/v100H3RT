@@ -17,7 +17,7 @@
 //!
 //! 库开销（NCCL/cuBLAS 工作区）待在目标机测量，单列为未知项，不计入 `peak`。
 //!
-//! 真实规格对账：`REF2VA_CATALOG` 转录 catalog/v100.json 的 2 号
+//! 真实规格对账：`REF2VA_CATALOG` 转录 catalog/v100.json 的 1 号
 //! Ref2VA schema（532 张量，按层归并形状×数量），`catalog_resident` 逐
 //! 张量计算每卡 FP16 常驻（主干/refiner 大矩阵按 TP4 分片、其余复制、
 //! 16 字节对齐），与 catalog/v100.json 的 9.467 GiB/卡估值对账。
@@ -111,7 +111,7 @@ impl Budget {
     }
 }
 
-/// 真实规格张量条目（转录自 catalog/v100.json 2 号 Ref2VA schema，
+/// 真实规格张量条目（转录自 catalog/v100.json 1 号 Ref2VA schema，
 /// 532 张量，按层归并形状×数量；`#` 为层号占位）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CatalogEntry {
@@ -125,7 +125,7 @@ pub struct CatalogEntry {
     pub count: usize,
 }
 
-/// 2 号 Ref2VA（minimax_h3_ref2va_pruned_bf16.safetensors，37.463 GiB，
+/// 1 号 Ref2VA（minimax_h3_ref2va_pruned_bf16.safetensors，37.463 GiB，
 /// 532 张量；文件名标 BF16，实际 F32×10、BF16×420、F16×102 混合）。
 pub const REF2VA_CATALOG: &[CatalogEntry] = &[
     CatalogEntry {
@@ -460,7 +460,7 @@ pub fn catalog_resident(entries: &[CatalogEntry]) -> Result<CatalogResident> {
     })
 }
 
-/// catalog/v100.json 2 号目标 FP16 估值：9.467 GiB/卡
+/// catalog/v100.json 1 号目标 FP16 估值：9.467 GiB/卡
 /// 通信、激活与库工作区；原 8.972 GiB 仅覆盖 50 层大矩阵）。
 pub const REF2VA_ESTIMATE_GIB: f64 = 9.467;
 

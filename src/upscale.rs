@@ -1,4 +1,4 @@
-//! 3D latent upscaler：6 号模型 `latent_upscale_models
+//! 3D latent upscaler：5 号模型 `latent_upscale_models
 //! minimax_h3_latent_upscaler_3d_fp16.safetensors` 的主机参考实现。
 //!
 //! EDM 风格 3D 卷积 upsampler：通道归一化 → 3D conv_in → in_blocks →
@@ -17,7 +17,7 @@
 //!   路径在 sm70，本文件不含 GPU 符号；
 //! - 结构参数显式可配（[`UpscaleConfig`]）：块数、块类型、上采样倍率
 //!   与轴、归一化槽位对应、resize 方式；默认 `catalog_3d()` 按
-//!   catalog 6 号 schema 转录；
+//!   catalog 5 号 schema 转录；
 //! - 低分辨率生成后的“重建 RoPE、条件空间位置、音视频时间对齐”属于
 //!   接线，本文件只给 latent 网格映射
 //!   + 时间对齐表，见 [`LatentGrid`] / [`UpscaleGridMap`]）；
@@ -26,7 +26,7 @@
 //!   源码/训练统计。
 //!
 //! 缺口
-//! - -1：catalog 6 号每个 block 同时含 Temporal
+//! - -1：catalog 5 号每个 block 同时含 Temporal
 //!   $[512,1,5,1,1]$）与 Residual（`in_layers`/`out_layers`）键集，
 //!   块内两种子块如何组合、`in_layers.{1,3}`（weight $[512]$）与
 //!   `out_layers.{0,1}` 的确切角色未定；默认参考按 mmh3 文档化公式取
@@ -52,20 +52,20 @@ pub const HIDDEN: usize = 512;
 pub const GROUPS: usize = 32;
 /// 组归一化 epsilon（PyTorch 默认）。
 pub const NORM_EPSILON: f32 = 1e-5;
-/// catalog 6 号 in/out_blocks 的块数（各 6）。
+/// catalog 5 号 in/out_blocks 的块数（各 6）。
 pub const CATALOG_BLOCKS: usize = 6;
-/// catalog 6 号 dwconv 的时间核长（$[512,1,5,1,1]$）。
+/// catalog 5 号 dwconv 的时间核长（$[512,1,5,1,1]$）。
 pub const CATALOG_TEMPORAL_KERNEL: usize = 5;
-/// catalog 6 号文件名登记的 upscaler（3×）。
+/// catalog 5 号文件名登记的 upscaler（3×）。
 pub const CATALOG_SCALE: usize = 3;
-/// catalog 6 号张量总数。
+/// catalog 5 号张量总数。
 pub const CATALOG_TENSOR_COUNT: usize = 322;
-/// catalog 6 号数据区字节（322 张量 F16 合计）。
+/// catalog 5 号数据区字节（322 张量 F16 合计）。
 pub const CATALOG_DATA_BYTES: usize = 690_560_432;
-/// catalog 6 号文件总字节（含头部）。
+/// catalog 5 号文件总字节（含头部）。
 pub const CATALOG_FILE_BYTES: u64 = 690_592_672;
 
-/// catalog 6 号 schema 条目（转录自 catalog/v100.json，`#` 为层号占位）。
+/// catalog 5 号 schema 条目（转录自 catalog/v100.json，`#` 为层号占位）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UpscalerCatalogEntry {
     /// 模式键（无前缀）。
@@ -84,7 +84,7 @@ impl UpscalerCatalogEntry {
     }
 }
 
-/// catalog 6 号 schema 表（36 模式，322 张量，全 F16）。
+/// catalog 5 号 schema 表（36 模式，322 张量，全 F16）。
 ///
 /// 计数核对：conv_in/out 4 + embed 4 + norm_out 2 + in_blocks 156 +
 /// out_blocks 156 = 322；每块家族 156 = emb_layers 24 + in_layers 48 +
@@ -337,7 +337,7 @@ pub struct UpscalerCatalogReport {
     pub matched: Vec<(&'static str, usize)>,
 }
 
-/// 按真实 6 号 schema 校验一个 safetensors 索引（只读头部与形状，
+/// 按真实 5 号 schema 校验一个 safetensors 索引（只读头部与形状，
 /// 不读数据区数值）。
 ///
 /// 形状/布局：索引内每个张量键必须唯一匹配 [`UPSCALER_CATALOG`] 的
@@ -355,7 +355,7 @@ pub fn validate_catalog_shapes(index: &Index) -> Result<UpscalerCatalogReport> {
         if info.dtype != DType::F16 {
             return Err(Error::tensor(
                 &info.name,
-                format!("6 号 upscaler 张量精度 {:?} 应为 F16", info.dtype),
+                format!("5 号 upscaler 张量精度 {:?} 应为 F16", info.dtype),
             ));
         }
         data_bytes += info.byte_count();
@@ -372,7 +372,7 @@ pub fn validate_catalog_shapes(index: &Index) -> Result<UpscalerCatalogReport> {
             if hits.is_empty() {
                 return Err(Error::tensor(
                     &info.name,
-                    format!("键/形状 {:?} 未匹配 6 号 catalog 任何模式", info.shape),
+                    format!("键/形状 {:?} 未匹配 5 号 catalog 任何模式", info.shape),
                 ));
             }
             return Err(Error::tensor(
@@ -384,14 +384,14 @@ pub fn validate_catalog_shapes(index: &Index) -> Result<UpscalerCatalogReport> {
     }
     if index.tensors().len() != CATALOG_TENSOR_COUNT {
         return Err(Error::spec(format!(
-            "6 号 upscaler 张量数 {} 应为 {}",
+            "5 号 upscaler 张量数 {} 应为 {}",
             index.tensors().len(),
             CATALOG_TENSOR_COUNT
         )));
     }
     if data_bytes != CATALOG_DATA_BYTES {
         return Err(Error::spec(format!(
-            "6 号 upscaler 数据区 {} 字节应为 {CATALOG_DATA_BYTES}",
+            "5 号 upscaler 数据区 {} 字节应为 {CATALOG_DATA_BYTES}",
             data_bytes
         )));
     }
@@ -462,7 +462,7 @@ pub enum BlockKind {
 /// scale 为 0、mean/std 长度不符）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct UpscaleConfig {
-    /// 上采样倍率（6 号为 3）。
+    /// 上采样倍率（5 号为 3）。
     pub scale: usize,
     /// latent 通道数（24）。
     pub channels: usize,
@@ -472,9 +472,9 @@ pub struct UpscaleConfig {
     pub groups: usize,
     /// 组归一化 epsilon。
     pub epsilon: f32,
-    /// 输入侧块表（6 号 6 块）。
+    /// 输入侧块表（5 号 6 块）。
     pub in_blocks: Vec<BlockKind>,
-    /// 输出侧块表（6 号 6 块）。
+    /// 输出侧块表（5 号 6 块）。
     pub out_blocks: Vec<BlockKind>,
     /// 插值方式。
     pub resize: ResizeKind,
@@ -485,9 +485,9 @@ pub struct UpscaleConfig {
     pub mean: Vec<f32>,
     /// 输入归一化标准差（通道数长度，须全 > 0）。
     pub std: Vec<f32>,
-    /// conv_in/conv_out 与残差块卷积的核长（6 号 3）。
+    /// conv_in/conv_out 与残差块卷积的核长（5 号 3）。
     pub conv_kernel: usize,
-    /// 调制 embedding 输入维（6 号 64 = hidden/8）。
+    /// 调制 embedding 输入维（5 号 64 = hidden/8）。
     pub embed_dim: usize,
     /// 残差块子层槽位
     /// norm1 = `in_layers.{slot_norm1}`（GN 仿射），
@@ -500,7 +500,7 @@ pub struct UpscaleConfig {
 }
 
 impl UpscaleConfig {
-    /// catalog 6 号默认结构（3×、24/512/32、6+6 块、trilinear、三轴
+    /// catalog 5 号默认结构（3×、24/512/32、6+6 块、trilinear、三轴
     /// 同扩）。mean/std 未登记进模型文件：给合成小值（±0.25 网格），
     /// 缺口 -2 对照 LBH 训练统计后替换。
     pub fn catalog_3d() -> Self {

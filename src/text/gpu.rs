@@ -317,7 +317,7 @@ pub struct QwenRankWeights {
 ///
 /// 源格式：
 /// - Bf16/Fp16：逻辑形状张量直接解码后分段；
-/// - Int4ConvRot（11 号）：I8 容器 + F32 逐行 scale + U8 描述，经
+/// - Int4ConvRot（7 号）：I8 容器 + F32 逐行 scale + U8 描述，经
 ///   [crate::weights::quant::decode_int4_convrot] 真实还原（Hadamard +
 ///   scale + FP16）；登记布局未核验时明确拒绝。
 ///
@@ -338,7 +338,7 @@ pub fn load_qwen_rank_layer(
             Error::spec(format!("层 {layer} 越界（层数 {}）", config.layers)).with_layer(layer),
         );
     }
-    // INT4 ConvRot（11 号）：若缺少已核验的登记布局，在读任何张量
+    // INT4 ConvRot（7 号）：若缺少已核验的登记布局，在读任何张量
     // 之前统一拒绝，禁止猜测 bit 排列。
     if matches!(source, WeightSource::Int4ConvRot(_)) && Int4Layout::registered_layout().is_none() {
         return Err(Error::other(
@@ -352,7 +352,7 @@ pub fn load_qwen_rank_layer(
     let p = format!("model.layers.{layer}");
     let key = |relative: &str| format!("{p}.{relative}");
 
-    // 清单 11 号的四个归一化权重仍为 BF16；只有线性投影是 INT4。
+    // 清单 7 号的四个归一化权重仍为 BF16；只有线性投影是 INT4。
     let norm_source = match &source {
         WeightSource::Int4ConvRot(path) => WeightSource::Bf16(path.clone()),
         other => other.clone(),
@@ -520,7 +520,7 @@ pub struct VisionWeightsF16 {
 
 /// 装载视觉塔权重（FP16）。
 ///
-/// catalog 11 号视觉塔全部登记为 BF16：`Int4ConvRot` 源不适用（明确拒绝，
+/// catalog 7 号视觉塔全部登记为 BF16：`Int4ConvRot` 源不适用（明确拒绝，
 /// 不猜测哪些张量走量化）。
 ///
 /// 错误条件：键缺失；形状不符；权重非有限/超 FP16 范围。
@@ -531,7 +531,7 @@ pub fn load_vision_weights_f16(
 ) -> Result<VisionWeightsF16> {
     if matches!(source, WeightSource::Int4ConvRot(_)) {
         return Err(Error::other(
-            "视觉塔权重在 catalog 11 号全部登记为 BF16，INT4 ConvRot 源不适用",
+            "视觉塔权重在 catalog 7 号全部登记为 BF16，INT4 ConvRot 源不适用",
         )
         .with_path(path.display().to_string()));
     }

@@ -152,7 +152,7 @@ pub fn validate(
     Ok(shards)
 }
 
-/// 真实规格（catalog 11 号）校验：整卡 64Q/8KV（group 8），TP4 每卡 16Q/2KV。
+/// 真实规格（catalog 7 号）校验：整卡 64Q/8KV（group 8），TP4 每卡 16Q/2KV。
 pub fn validate_catalog(policy: PrefillPolicy) -> Result<Vec<HeadShard>> {
     validate(policy, &QwenConfig::catalog(), RANKS, Some(8))
 }

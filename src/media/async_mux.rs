@@ -125,6 +125,8 @@ fn cleanup_raw(plan: &MuxPlan) {
 pub struct AsyncMuxPipeline {
     config: AsyncMuxConfig,
     tx: Option<SyncSender<MuxMessage>>,
+    /// `start=false` 时的启动闸门：放行前工作线程不消费队列。
+    gate: Option<mpsc::Sender<()>>,
     handle: Option<JoinHandle<()>>,
     video_submitted: Arc<AtomicUsize>,
     pcm_submitted: Arc<AtomicUsize>,
@@ -172,22 +174,19 @@ impl AsyncMuxPipeline {
         let video_submitted = Arc::new(AtomicUsize::new(0));
         let pcm_submitted = Arc::new(AtomicUsize::new(0));
         let worker_plan = plan.clone();
+        // start=false：工作线程先等闸门（finish/cancel/Drop 放行），此前不消费
+        // 队列中任何消息，使队列冻结可被测试确定性依赖。
+        let (gate, gate_rx) = if start {
+            (None, None)
+        } else {
+            let (gate, gate_rx) = mpsc::channel();
+            (Some(gate), Some(gate_rx))
+        };
         let handle = std::thread::Builder::new()
             .name("h3rt-async-mux".to_string())
             .spawn(move || {
-                if !start {
-                    while let Ok(message) = rx.recv() {
-                        if let MuxMessage::Finish(ack) = message {
-                            let report = muxer.run(&worker_plan);
-                            if report.is_err() {
-                                cleanup_raw(&worker_plan);
-                            }
-                            let _ = ack.send(report);
-                            return;
-                        }
-                    }
-                    cleanup_raw(&worker_plan);
-                    return;
+                if let Some(gate_rx) = gate_rx {
+                    let _ = gate_rx.recv();
                 }
                 let mut pending_error: Option<Error> = None;
                 loop {
@@ -229,6 +228,7 @@ impl AsyncMuxPipeline {
         Ok(Self {
             config,
             tx: Some(tx),
+            gate,
             handle: Some(handle),
             video_submitted,
             pcm_submitted,
@@ -329,6 +329,7 @@ impl AsyncMuxPipeline {
     /// 错误条件：工作线程已退出/异常；FFmpeg 工具缺失或执行失败；probe
     /// 不符；队列溢出。失败时临时文件已清理、已有成品不动。
     pub fn finish(mut self) -> Result<MuxReport> {
+        self.gate = None;
         let tx = self
             .tx
             .take()
@@ -365,6 +366,7 @@ impl AsyncMuxPipeline {
     }
 
     fn stop_and_cleanup(&mut self) -> Result<()> {
+        self.gate = None;
         self.tx.take();
         let joined = match self.handle.take() {
             Some(handle) => handle

@@ -999,14 +999,14 @@ fn f_items(cfg: &CapabilityConfig) -> Vec<CapabilityItem> {
     );
     push(
         if cfg.upscale_active {
-            Some("3D latent upscaler（catalog 6 号，3×，随配置）")
+            Some("3D latent upscaler（catalog 5 号，3×，随配置）")
         } else {
             None
         },
         Some("默认直接目标分辨率生成（初次单独对照；生产 FP16 在 sm70 侧，待在目标机验证）"),
         "F09",
         "3D latent upscaler",
-        "6 号 safetensors（322 张量 / 690,560,432 字节，对照 catalog）；缺口 F09-1/2/3（块内组合、mean·std 统计、3× 与插值语义）待对照 LBH 源码（待在目标机验证）；主机参考在默认构建可用",
+        "5 号 safetensors（322 张量 / 690,560,432 字节，对照 catalog）；缺口 F09-1/2/3（块内组合、mean·std 统计、3× 与插值语义）待对照 LBH 源码（待在目标机验证）；主机参考在默认构建可用",
     );
     push(
         if cfg.windowed_active {

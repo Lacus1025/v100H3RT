@@ -96,7 +96,6 @@ fn print_help() {
     eprintln!(
         "        [--reference-image <png>]... [--image <png>]... [--video <mp4>]... [--audio <wav>]..."
     );
-    eprintln!("        [--first-frame <png>] [--last-frame <png>]");
     eprintln!("        [--lora <safetensors>] [--lora-strength 1.0] [--overwrite]");
     eprintln!("        [--budget <bytes>] [--window <max_latent_t>[:overlap]]");
     eprintln!("  v100h3rt generate --request <request.json> --catalog-root <models>");
@@ -106,7 +105,7 @@ fn print_help() {
     eprintln!("  v100h3rt capability");
     eprintln!("  v100h3rt --help | --version");
     eprintln!(
-        "说明：--reference-image 始终作为 Ref2VA 参考；单张 --image 且无其它参考素材时作为首帧；多张图或配合 --video/--audio 时作为 Ref2VA 参考。"
+        "说明：--reference-image 与 --image 均作为 Ref2VA 参考图片；不带任何参考素材时执行纯文生音视频（T2VA）。"
     );
 }
 
@@ -553,11 +552,8 @@ struct DirectGenerateOptions {
     seed: u64,
     output: String,
     images: Vec<String>,
-    reference_image: bool,
     videos: Vec<String>,
     audios: Vec<String>,
-    first_frame: Option<String>,
-    last_frame: Option<String>,
     lora: Option<String>,
     lora_strength: f32,
 }
@@ -603,11 +599,8 @@ fn parse_generate_options(args: &[String]) -> Result<GenerateOptions, String> {
     let mut seed = 0u64;
     let mut output = None;
     let mut images = Vec::new();
-    let mut reference_image = false;
     let mut videos = Vec::new();
     let mut audios = Vec::new();
-    let mut first_frame = None;
-    let mut last_frame = None;
     let mut lora = None;
     let mut lora_strength = None;
     let mut direct_seen = false;
@@ -663,7 +656,6 @@ fn parse_generate_options(args: &[String]) -> Result<GenerateOptions, String> {
             }
             "--reference-image" => {
                 direct_seen = true;
-                reference_image = true;
                 images.push(value(args, &mut i, "--reference-image")?);
             }
             "--image" => {
@@ -677,14 +669,6 @@ fn parse_generate_options(args: &[String]) -> Result<GenerateOptions, String> {
             "--audio" => {
                 direct_seen = true;
                 audios.push(value(args, &mut i, "--audio")?);
-            }
-            "--first-frame" => {
-                direct_seen = true;
-                first_frame = Some(value(args, &mut i, "--first-frame")?);
-            }
-            "--last-frame" => {
-                direct_seen = true;
-                last_frame = Some(value(args, &mut i, "--last-frame")?);
             }
             "--lora" => {
                 direct_seen = true;
@@ -759,11 +743,8 @@ fn parse_generate_options(args: &[String]) -> Result<GenerateOptions, String> {
             seed,
             output: output.ok_or_else(|| "缺少 --output".to_owned())?,
             images,
-            reference_image,
             videos,
             audios,
-            first_frame,
-            last_frame,
             lora,
             lora_strength: lora_strength.unwrap_or(1.0),
         })
@@ -955,13 +936,6 @@ fn discover_direct_models(
 ) -> Result<v100h3rt::pipeline::execute::Models, String> {
     use v100h3rt::pipeline::Family;
     let dit = match family {
-        Family::Fl2va => pick_model(
-            root,
-            "diffusion_models",
-            &["minimax_h3_fl2va_pruned_int8_convrot.safetensors"],
-            &["fl2va"],
-            "FL2VA DiT",
-        ),
         Family::Ref2va => pick_model(
             root,
             "diffusion_models",
@@ -969,7 +943,7 @@ fn discover_direct_models(
                 "minimax_h3_ref2va_pruned_bf16.safetensors",
                 "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
             ],
-            &["ref2va"],
+            &["minimax_h3_ref2va_"],
             "Ref2VA DiT",
         ),
     }?;
@@ -1070,34 +1044,16 @@ fn build_direct_request(
     model_dir: &str,
     video_only: bool,
 ) -> Result<(GenerateRequest, TempRequest), String> {
-    use v100h3rt::pipeline::Family;
     let cwd = std::env::current_dir().map_err(|error| format!("读取当前目录失败：{error}"))?;
     let root = absolute_lexical(model_dir, &cwd)?;
     if !root.is_dir() {
         return Err(format!("模型目录不存在或不是目录：{}", root.display()));
     }
 
-    let mut images = direct.images.clone();
-    let mut first_frame = direct.first_frame.clone();
-    let last_frame = direct.last_frame.clone();
-    let has_explicit_keyframe = first_frame.is_some() || last_frame.is_some();
-    let has_other_reference = !direct.videos.is_empty() || !direct.audios.is_empty();
-    if !direct.reference_image
-        && images.len() == 1
-        && !has_other_reference
-        && !has_explicit_keyframe
-    {
-        first_frame = images.pop();
-    }
-    let has_references = !images.is_empty() || has_other_reference;
-    if (first_frame.is_some() || last_frame.is_some()) && has_references {
-        return Err("首尾帧与多素材参考不能混用（FL2VA 与 Ref2VA 是不同家族）".to_owned());
-    }
-    let family = if has_references {
-        Family::Ref2va
-    } else {
-        Family::Fl2va
-    };
+    let images = direct.images.clone();
+    let has_references =
+        !images.is_empty() || !direct.videos.is_empty() || !direct.audios.is_empty();
+    let family = v100h3rt::pipeline::Family::Ref2va;
     let models = discover_direct_models(&root, family, video_only)?;
     let turbo = match &direct.lora {
         Some(lora) => Some((resolve_lora_path(&root, lora, &cwd)?, direct.lora_strength)),
@@ -1124,13 +1080,7 @@ fn build_direct_request(
     }
     let output_rel = relative_path(&temp.dir, &output_abs)?;
     let mut fields = vec![
-        format!(
-            "\"family\":{}",
-            json_quote(match family {
-                Family::Fl2va => "fl2va",
-                Family::Ref2va => "ref2va",
-            })
-        ),
+        format!("\"family\":{}", json_quote("ref2va")),
         format!("\"prompt\":{}", json_quote(&direct.prompt)),
         format!("\"width\":{}", direct.width),
         format!("\"height\":{}", direct.height),
@@ -1151,18 +1101,6 @@ fn build_direct_request(
             "\"turbo\":{{\"path\":{},\"strength\":{}}}",
             json_quote(&path),
             strength
-        ));
-    }
-    if let Some(frame) = &first_frame {
-        fields.push(format!(
-            "\"first_frame\":{}",
-            json_quote(&to_request_path(frame)?)
-        ));
-    }
-    if let Some(frame) = &last_frame {
-        fields.push(format!(
-            "\"last_frame\":{}",
-            json_quote(&to_request_path(frame)?)
         ));
     }
     if has_references {
@@ -1632,7 +1570,7 @@ fn decode_tensor(
 
 /// `sm70` 生产 generate 后端构造：DiT/VAE 由 `build_gpu_executor` 按
 /// 权重头与 h3 登记结构装载；文本提示词后端沿用 `--backend-config` 的
-/// 显式结构（纯文本 Qwen/词嵌入，键名按 catalog 11 号 schema，不猜）。
+/// 显式结构（纯文本 Qwen/词嵌入，键名按 catalog 7 号 schema，不猜）。
 ///
 /// 错误条件：缺 `--backend-config`；配置/权重不可读；Qwen hidden 与
 /// DiT text_dim 不符；GPU 执行器构造失败（带底层原因）。
@@ -1770,7 +1708,7 @@ fn build_host_executor(
     let dit_path = catalog_root.join(&request.models.dit);
     let (spec, tensors) = load_dit_weights(&dit_path)?;
 
-    // 文本链路（Qwen / 视觉塔 / 词嵌入；键名按 catalog 11 号 schema）。
+    // 文本链路（Qwen / 视觉塔 / 词嵌入；键名按 catalog 7 号 schema）。
     let text_cfg = json_object(&root, "text")?;
     let text_weights = catalog_root.join(json_str(text_cfg, "weights")?);
     let source = match json_str(text_cfg, "dtype")?.as_str() {

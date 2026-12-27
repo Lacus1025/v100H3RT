@@ -28,7 +28,6 @@ impl Drop for TempDir {
 
 fn touch_model_tree(root: &std::path::Path) {
     for relative in [
-        "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
         "diffusion_models/minimax_h3_ref2va_pruned_bf16.safetensors",
         "text_encoders/qwen3vl_32b_minimax_h3_int4_convrot.safetensors",
         "vae/minimax_h3_video_vae_fp16.safetensors",
@@ -60,8 +59,7 @@ fn help_and_version_are_successful_and_document_direct_generate() {
         "--model-dir",
         "--prompt",
         "--image",
-        "--first-frame",
-        "--last-frame",
+        "--reference-image",
         "--lora",
         "--overwrite",
         "--request",
@@ -69,6 +67,14 @@ fn help_and_version_are_successful_and_document_direct_generate() {
     ] {
         assert!(help.contains(expected), "help 缺 {expected}: {help}");
     }
+    assert!(
+        !help.contains("--first-frame"),
+        "help 不应再有 --first-frame: {help}"
+    );
+    assert!(
+        !help.contains("--last-frame"),
+        "help 不应再有 --last-frame: {help}"
+    );
     let (code, version, _stderr) = run_cli(&["--version"]);
     assert_eq!(code, 0);
     assert!(version.starts_with("v100h3rt "));
@@ -175,7 +181,7 @@ fn direct_generate_discovers_models_and_refuses_overwrite() {
     ]);
     // 默认构建没有 GPU，但请求、模型识别和阶段规划必须先全部通过。
     assert_eq!(code, 2, "stdout={stdout}\nstderr={stderr}");
-    assert!(stdout.contains("family Fl2va"), "stdout={stdout}");
+    assert!(stdout.contains("family Ref2va"), "stdout={stdout}");
     assert!(stdout.contains("mode T2va"), "stdout={stdout}");
     assert!(stdout.contains("64×32"), "stdout={stdout}");
 
@@ -195,7 +201,7 @@ fn direct_generate_discovers_models_and_refuses_overwrite() {
 }
 
 #[test]
-fn single_image_is_img2video_and_multiple_images_are_ref2va() {
+fn single_and_multiple_images_are_ref2va_references() {
     let dir = TempDir::new("modes");
     touch_model_tree(&dir.0);
     let image = dir.0.join("frame.png");
@@ -206,6 +212,7 @@ fn single_image_is_img2video_and_multiple_images_are_ref2va() {
     let image_text = image.to_string_lossy().into_owned();
     let second_text = second.to_string_lossy().into_owned();
     let out1 = dir.0.join("one.mp4");
+    // 单张 --image 作为参考图片，不再是首/尾帧。
     let (code, stdout, stderr) = run_cli(&[
         "generate",
         "--model-dir",
@@ -218,9 +225,12 @@ fn single_image_is_img2video_and_multiple_images_are_ref2va() {
         out1.to_str().unwrap(),
     ]);
     assert_eq!(code, 2, "stderr={stderr}");
-    assert!(stdout.contains("family Fl2va"), "stdout={stdout}");
-    assert!(stdout.contains("mode FirstLast"), "stdout={stdout}");
+    assert!(
+        stdout.contains("family Ref2va") && stdout.contains("mode Reference"),
+        "{stdout}"
+    );
 
+    // --reference-image 同样。
     let (code, stdout, stderr) = run_cli(&[
         "generate",
         "--model-dir",
@@ -239,6 +249,7 @@ fn single_image_is_img2video_and_multiple_images_are_ref2va() {
     );
 
     let out2 = dir.0.join("two.mp4");
+    // 多张 --image 也全部作为参考图片。
     let (code, stdout, stderr) = run_cli(&[
         "generate",
         "--model-dir",

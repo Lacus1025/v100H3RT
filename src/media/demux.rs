@@ -68,9 +68,6 @@ pub struct VideoDemux {
     pub max_frames: usize,
     /// `true` 为静图（单帧，不做 fps 重采样）。
     pub still: bool,
-    /// `true` = 等比覆盖后居中裁切（`scale=WxH:force_original_aspect_ratio=
-    /// increase,crop=WxH`，尾帧语义）；`false` = 直接拉伸（首帧与参考素材）。
-    pub cover: bool,
 }
 
 impl VideoDemux {
@@ -92,14 +89,7 @@ impl VideoDemux {
             self.input.display().to_string(),
         ];
         if self.still {
-            let scale = if self.cover {
-                format!(
-                    "scale={}x{}:force_original_aspect_ratio=increase:flags=bicubic,crop={}:{}",
-                    self.width, self.height, self.width, self.height
-                )
-            } else {
-                format!("scale={}x{}:flags=bicubic", self.width, self.height)
-            };
+            let scale = format!("scale={}x{}:flags=bicubic", self.width, self.height);
             args.push("-frames:v".to_owned());
             args.push("1".to_owned());
             args.push("-vf".to_owned());

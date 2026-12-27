@@ -1,6 +1,6 @@
 //! 采样与缓存策略少步采样、跨步缓存与分辨率策略集成测试。
 //!
-//! 全部为主机真实计算：catalog/v100.json 实读四款 Turbo；σ 网格对照
+//! 全部为主机真实计算：catalog/v100.json 实读已登记 Turbo；σ 网格对照
 //! f64 公式固定值；仿射闭式速度场（可解析积分）对照求解器轨迹固定相对误差
 //! 量级；门控/缓存/决策/外推的序列行为逐值固定住。
 
@@ -40,16 +40,12 @@ use v100h3rt::sampler::turbo::{PresetGeneration, Solver, TurboPreset};
 
 const CATALOG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/catalog/v100.json");
 
-const FL4V10: &str =
-    "loras/minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_resized_avg_rank_21_bf16.safetensors";
-const FL4V11: &str =
-    "loras/minimax_h3_fl2v_turbo_4step_v1.1_768p_comfyui_resized_avg_rank_64_bf16.safetensors";
-const FL8V10: &str = "loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors";
 const REF4V01: &str =
     "loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_resized_avg_rank_21_bf16.safetensors";
 const REF8V11: &str = "loras/minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors";
-const FL_BASE: &str = "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors";
 const REF_BASE: &str = "diffusion_models/minimax_h3_ref2va_pruned_bf16.safetensors";
+/// 另一款已登记 Ref2VA 底模（底模变化测试用）。
+const REF_BASE_ALT: &str = "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors";
 
 fn catalog() -> Catalog {
     Catalog::load(Path::new(CATALOG)).expect("读取 catalog/v100.json")
@@ -63,36 +59,12 @@ fn load_preset(turbo: Turbo, path: &str, base: &str) -> TurboPreset {
 }
 
 // ---------------------------------------------------------------------------
-// 四款目标机 Turbo 预设
+// 已登记 Turbo 预设
 // ---------------------------------------------------------------------------
 
 #[test]
 fn f01_presets_bind_family_steps_and_scale_mode() {
     let cases = [
-        (
-            Turbo::Fl4V10,
-            FL4V10,
-            Family::Fl2va,
-            4,
-            ScaleMode::Baked,
-            FL_BASE,
-        ),
-        (
-            Turbo::Fl4V11,
-            FL4V11,
-            Family::Fl2va,
-            4,
-            ScaleMode::Baked,
-            FL_BASE,
-        ),
-        (
-            Turbo::Fl8V10,
-            FL8V10,
-            Family::Fl2va,
-            8,
-            ScaleMode::AlphaOverRank,
-            FL_BASE,
-        ),
         (
             Turbo::Ref4V01,
             REF4V01,
@@ -118,28 +90,27 @@ fn f01_presets_bind_family_steps_and_scale_mode() {
         assert_eq!(loaded.scale_mode, scale_mode, "{path}");
         assert_eq!(loaded.turbo, turbo, "{path}");
     }
-    // 跨家族/跨步数组合必须报错（对照 lora::Turbo::validate，4/4/8/4 绑定）。
+    // 跨步数组合必须报错（对照 lora::Turbo::validate，Ref4V01/Ref8V11 绑定）。
     assert!(
-        TurboPreset::load(&catalog(), Turbo::Ref4V01, FL4V10).is_err(),
-        "Ref turbo 与 FL 4 步适配器不得匹配"
+        TurboPreset::load(&catalog(), Turbo::Ref8V11, REF4V01).is_err(),
+        "8 步 turbo 与 4 步适配器不得匹配"
     );
     assert!(
-        TurboPreset::load(&catalog(), Turbo::Fl8V10, REF4V01).is_err(),
-        "FL 8 步 turbo 与 Ref 4 步适配器不得匹配"
+        TurboPreset::load(&catalog(), Turbo::Ref4V01, REF8V11).is_err(),
+        "4 步 turbo 与 8 步适配器不得匹配"
     );
     // 适配器未登记 → 报错（禁止静默忽略）。
-    assert!(TurboPreset::load(&catalog(), Turbo::Fl4V10, "loras/unknown.safetensors").is_err());
+    assert!(TurboPreset::load(&catalog(), Turbo::Ref4V01, "loras/unknown.safetensors").is_err());
     // 底模未声明 → validate 报错（不能从适配器推导）。
-    let unbased = TurboPreset::load(&catalog(), Turbo::Fl4V10, FL4V10).expect("load 不要求底模");
+    let unbased = TurboPreset::load(&catalog(), Turbo::Ref4V01, REF4V01).expect("load 不要求底模");
     assert!(unbased.validate().is_err());
 }
 
 #[test]
 fn f01_forwards_count_and_sigma_grid_pins() {
     // 实际前向次数 = 步数（终点 σ = 0 不再调用模型）。
-    assert_eq!(load_preset(Turbo::Fl4V10, FL4V10, FL_BASE).forwards(), 4);
-    assert_eq!(load_preset(Turbo::Fl4V11, FL4V11, FL_BASE).forwards(), 4);
-    assert_eq!(load_preset(Turbo::Fl8V10, FL8V10, FL_BASE).forwards(), 8);
+    assert_eq!(load_preset(Turbo::Ref4V01, REF4V01, REF_BASE).forwards(), 4);
+    assert_eq!(load_preset(Turbo::Ref8V11, REF8V11, REF_BASE).forwards(), 8);
     assert_eq!(load_preset(Turbo::Ref4V01, REF4V01, REF_BASE).forwards(), 4);
     assert_eq!(load_preset(Turbo::Ref8V11, REF8V11, REF_BASE).forwards(), 8);
 
@@ -149,7 +120,7 @@ fn f01_forwards_count_and_sigma_grid_pins() {
         let base = 1.0 - index as f64 / steps as f64;
         shift * base / (1.0 + (shift - 1.0) * base)
     }
-    let p4 = load_preset(Turbo::Fl4V10, FL4V10, FL_BASE);
+    let p4 = load_preset(Turbo::Ref4V01, REF4V01, REF_BASE);
     let (video, audio) = p4.grid.sigmas();
     assert_eq!(video.len(), 5);
     assert_eq!(audio.len(), 5);
@@ -183,8 +154,8 @@ fn f01_forwards_count_and_sigma_grid_pins() {
             "audio[{index}]"
         );
     }
-    // 8 步（Fl8V10）固定一组 σ 值。
-    let p8 = load_preset(Turbo::Fl8V10, FL8V10, FL_BASE);
+    // 8 步（Ref8V11）固定一组 σ 值。
+    let p8 = load_preset(Turbo::Ref8V11, REF8V11, REF_BASE);
     let (video8, audio8) = p8.grid.sigmas();
     assert_eq!(video8.len(), 9);
     for index in 0..=8 {
@@ -199,7 +170,7 @@ fn f01_forwards_count_and_sigma_grid_pins() {
 
 #[test]
 fn f01_preset_switch_refiner_invalidation_rules() {
-    let adapter = load_preset(Turbo::Fl4V10, FL4V10, FL_BASE);
+    let adapter = load_preset(Turbo::Ref4V01, REF4V01, REF_BASE);
     let mut generation = PresetGeneration::new();
     assert_eq!(generation.refiner_generation(), 0);
 
@@ -226,12 +197,12 @@ fn f01_preset_switch_refiner_invalidation_rules() {
     assert_eq!(generation.refiner_generation(), 2);
 
     // 适配器变化：失效。
-    let other = load_preset(Turbo::Fl4V11, FL4V11, FL_BASE);
+    let other = load_preset(Turbo::Ref4V01, REF4V01, REF_BASE);
     assert!(generation.switch(&other), "适配器变化必须失效 refiner");
     assert_eq!(generation.refiner_generation(), 3);
 
     // 底模变化：失效。
-    let other_base = load_preset(Turbo::Fl4V11, FL4V11, REF_BASE);
+    let other_base = load_preset(Turbo::Ref4V01, REF4V01, REF_BASE_ALT);
     assert!(generation.switch(&other_base), "底模变化必须失效 refiner");
     assert_eq!(generation.refiner_generation(), 4);
 
@@ -243,10 +214,10 @@ fn f01_preset_switch_refiner_invalidation_rules() {
 #[test]
 fn f01_strength_defaults_one_and_example_configurable() {
     // 默认 1.0。
-    assert_eq!(load_preset(Turbo::Fl8V10, FL8V10, FL_BASE).strength, 1.0);
-    // 8 步 FL 适配器服务器组合曾用 0.75：仅作可配示例值
+    assert_eq!(load_preset(Turbo::Ref8V11, REF8V11, REF_BASE).strength, 1.0);
+    // 8 步 Ref2VA 适配器服务器组合曾用 0.75：仅作可配示例值
     // （服务器组合线索，非默认，LoRA 规则）。
-    let example = load_preset(Turbo::Fl8V10, FL8V10, FL_BASE).with_strength(0.75);
+    let example = load_preset(Turbo::Ref8V11, REF8V11, REF_BASE).with_strength(0.75);
     assert_eq!(example.strength, 0.75);
     example.validate().expect("0.75 强度应通过验证");
 }
@@ -483,13 +454,13 @@ fn f03_missing_forced_points_are_rejected() {
     let (video, _) = grid.sigmas();
 
     // 强制点在网格中 → 通过。
-    let preset = load_preset(Turbo::Fl4V10, FL4V10, FL_BASE).with_forced_points(vec![video[1]]);
+    let preset = load_preset(Turbo::Ref4V01, REF4V01, REF_BASE).with_forced_points(vec![video[1]]);
     grid.validate_against(&preset).expect("存在点应通过");
 
     // 缺一点 → 报错，且错误带缺失点（4 步 video 分支为
     // 1, 0.9730, 0.9231, 0.8, 0，0.85 不在其中）。
     let preset2 =
-        load_preset(Turbo::Fl4V10, FL4V10, FL_BASE).with_forced_points(vec![video[2], 0.85]);
+        load_preset(Turbo::Ref4V01, REF4V01, REF_BASE).with_forced_points(vec![video[2], 0.85]);
     let error = grid
         .validate_against(&preset2)
         .expect_err("缺失强制点必须报错");
@@ -498,16 +469,16 @@ fn f03_missing_forced_points_are_rejected() {
         "错误应包含缺失点: {error}"
     );
     // with_grid 方向同样执行校验（预设 → 网格）。
-    let preset3 = load_preset(Turbo::Fl4V10, FL4V10, FL_BASE).with_forced_points(vec![0.85]);
+    let preset3 = load_preset(Turbo::Ref4V01, REF4V01, REF_BASE).with_forced_points(vec![0.85]);
     assert!(preset3.with_grid(grid.clone()).is_err());
 
     // 容差内（1e-4）→ 通过。
     let near = (video[1] as f64 + 5e-5) as f32;
-    let preset4 = load_preset(Turbo::Fl4V10, FL4V10, FL_BASE).with_forced_points(vec![near]);
+    let preset4 = load_preset(Turbo::Ref4V01, REF4V01, REF_BASE).with_forced_points(vec![near]);
     grid.validate_against(&preset4).expect("容差内点应通过");
 
     // 强制点越界 → 报错。
-    let preset5 = load_preset(Turbo::Fl4V10, FL4V10, FL_BASE).with_forced_points(vec![1.5]);
+    let preset5 = load_preset(Turbo::Ref4V01, REF4V01, REF_BASE).with_forced_points(vec![1.5]);
     assert!(grid.validate_against(&preset5).is_err());
 }
 

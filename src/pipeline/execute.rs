@@ -142,13 +142,11 @@ pub fn init_latents(
 // 请求
 // ===========================================================================
 
-/// 请求的三种模式（生成管线「三种请求」）。
+/// 请求的两种模式（生成管线「两种请求」）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// 文生音视频：FL2VA 无关键帧，跳过输入 VAE。
+    /// 文生音视频：不带参考素材，跳过输入 VAE。
     T2va,
-    /// 首帧 / 尾帧 / 双帧：绑定第 0 帧与最后一帧。
-    FirstLast,
     /// 多素材参考：多图、视频、音轨。
     Reference,
 }
@@ -175,7 +173,7 @@ pub struct TurboSpec {
 /// 形状/单位：像素（32 倍数）、帧（24 fps）、样本（32 kHz）、字节路径。
 /// 所有权：独立持有；素材/输出路径相对 `base_dir`（请求文件目录），
 /// 模型路径相对 catalog 根（执行器配置提供）。
-/// 错误条件：见 `read`（字段缺失/类型不符/几何非法/跨家族混用/素材超限）。
+/// 错误条件：见 `read`（字段缺失/类型不符/几何非法/素材超限）。
 #[derive(Clone, Debug)]
 pub struct GenerateRequest {
     pub family: Family,
@@ -190,10 +188,6 @@ pub struct GenerateRequest {
     pub turbo: Option<TurboSpec>,
     /// 按素材数组顺序（稳定 ID 从 1 编号）。
     pub references: Vec<Reference>,
-    /// 首帧（FL2VA；相对请求文件目录）。
-    pub first_frame: Option<PathBuf>,
-    /// 尾帧（FL2VA）。
-    pub last_frame: Option<PathBuf>,
     /// 成品输出路径（相对请求文件目录）。
     pub output: PathBuf,
     /// 目标时间网格（`Grid::target` 已对齐）。
@@ -207,13 +201,12 @@ impl GenerateRequest {
     ///
     /// 校验（失败均带字段名/路径诊断）：
     /// - 未知顶层字段、缺失必需字段（family/prompt/width/height/frames/
-    ///   seed/steps/models/output）、类型不符；
+    ///   seed/steps/models/output）、类型不符（family 只接受 "ref2va"）；
     /// - 几何：宽高为正 32 倍数、帧数为正（`Grid::target`）；steps ≥ 1；
     /// - models 四项非空且为相对路径；turbo 强度为有限正数；
     /// - 素材上限：图 ≤ 9、视频 ≤ 3、独立音频 ≤ 3（超限明确诊断）；
     ///   每个素材对象恰好一个 picture/video/audio 键（soundtrack 只随
-    ///   video 出现）；
-    /// - 跨家族混用拒绝：fl2va 不允许多素材参考；ref2va 不允许首尾帧。
+    ///   video 出现）。
     ///
     /// 错误条件：文件不可读（Io）；JSON 损坏（Header，带 offset）；
     /// 上述任一校验失败（Spec/Shape，带字段名）。
@@ -242,8 +235,6 @@ impl GenerateRequest {
         let mut models = None;
         let mut turbo = None;
         let mut references: Vec<Reference> = Vec::new();
-        let mut first_frame = None;
-        let mut last_frame = None;
         let mut output = None;
 
         for (name, value) in entries {
@@ -267,8 +258,6 @@ impl GenerateRequest {
                 "models" => models = Some(parse_models(value, path)?),
                 "turbo" => turbo = Some(parse_turbo(value, path)?),
                 "references" => references = parse_references(value, path)?,
-                "first_frame" => first_frame = Some(parse_rel_path(value, name, path)?),
-                "last_frame" => last_frame = Some(parse_rel_path(value, name, path)?),
                 "output" => output = Some(parse_rel_path(value, name, path)?),
                 other => {
                     return Err(
@@ -293,19 +282,6 @@ impl GenerateRequest {
         }
         let grid = Grid::target(width, height, frames)?;
 
-        // 跨家族混用：fl2va 不带多素材参考；ref2va 不带首尾帧。
-        if family == Family::Fl2va && !references.is_empty() {
-            return Err(Error::spec(format!(
-                "跨家族混用：fl2va 底模不支持多素材参考（{}/张/段），请改用 ref2va",
-                references.len()
-            )));
-        }
-        if family == Family::Ref2va && (first_frame.is_some() || last_frame.is_some()) {
-            return Err(Error::spec(
-                "跨家族混用：ref2va 底模不支持首尾帧（请用 fl2va）",
-            ));
-        }
-
         Ok(Self {
             family,
             prompt,
@@ -317,33 +293,26 @@ impl GenerateRequest {
             models,
             turbo,
             references,
-            first_frame,
-            last_frame,
             output,
             grid,
             base_dir,
         })
     }
 
-    /// 模式（由关键帧/素材存在性决定；家族一致性已在 `read` 校验）。
+    /// 模式（由参考素材存在性决定）。
     pub fn mode(&self) -> Mode {
-        if self.first_frame.is_some() || self.last_frame.is_some() {
-            Mode::FirstLast
-        } else if !self.references.is_empty() {
+        if !self.references.is_empty() {
             Mode::Reference
         } else {
             Mode::T2va
         }
     }
 
-    /// 是否需要输入视觉 VAE（关键帧或图片/视频参考）。
+    /// 是否需要输入视觉 VAE（图片/视频参考）。
     pub fn has_visual(&self) -> bool {
-        self.first_frame.is_some()
-            || self.last_frame.is_some()
-            || self
-                .references
-                .iter()
-                .any(|reference| !matches!(reference, Reference::Audio(_)))
+        self.references
+            .iter()
+            .any(|reference| !matches!(reference, Reference::Audio(_)))
     }
 
     /// 是否需要输入音频 VAE（独立音频或配对音轨）。
@@ -353,18 +322,6 @@ impl GenerateRequest {
             Reference::Clip { soundtrack, .. } => soundtrack.is_some(),
             Reference::Picture(_) => false,
         })
-    }
-
-    /// 关键帧绑定（第 0 帧 / 最后一帧；顺序固定）。
-    pub fn keyframe_bindings(&self) -> Vec<usize> {
-        let mut out = Vec::new();
-        if self.first_frame.is_some() {
-            out.push(0);
-        }
-        if self.last_frame.is_some() {
-            out.push(self.grid.frames - 1);
-        }
-        out
     }
 
     /// 素材数组中各类型数量（图/视频/独立音频）。
@@ -409,12 +366,6 @@ impl GenerateRequest {
                     .with_path(path.display().to_string()))
             }
         };
-        if let Some(path) = &self.first_frame {
-            check(&self.resolve(path))?;
-        }
-        if let Some(path) = &self.last_frame {
-            check(&self.resolve(path))?;
-        }
         for reference in &self.references {
             match reference {
                 Reference::Picture(path) => check(&self.resolve(path))?,
@@ -456,10 +407,9 @@ impl GenerateRequest {
 
 fn parse_family(value: &crate::json::Value, path: &Path) -> Result<Family> {
     match value.as_str() {
-        Some("fl2va") => Ok(Family::Fl2va),
         Some("ref2va") => Ok(Family::Ref2va),
         _ => Err(Error::spec(format!(
-            "family 必须是 \"fl2va\" 或 \"ref2va\"，实际 {:?}",
+            "family 必须是 \"ref2va\"，实际 {:?}",
             value.as_str().unwrap_or("<非字符串>")
         ))
         .with_path(path.display().to_string())),
@@ -821,24 +771,14 @@ fn f32_from_bytes(bytes: &[u8]) -> Result<Vec<f32>> {
 // 采样器接口
 // ===========================================================================
 
-/// 一个条件（关键帧或参考）的 latent 视图（每步重新注入干净值）。
+/// 一个参考条件的 latent 视图（每步重新注入干净值）。
 ///
 /// 形状：视频 latent `[C, L, H, W]`、音频 latent `[Ca, 2, A]`，行主序 f32
 /// （已归一化）。单位：latent 帧。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ConditionView<'a> {
-    pub kind: ConditionKind,
     pub video: Option<(&'a [f32], [usize; 4])>,
     pub audio: Option<(&'a [f32], [usize; 3])>,
-}
-
-/// 条件类别。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConditionKind {
-    /// 关键帧（首/尾帧），绑定目标像素帧号。
-    Keyframe { frame_index: usize },
-    /// 多素材参考（静图 / 剪辑 / 纯音频）。
-    Reference,
 }
 
 /// 一次采样前向的输入视图（行主序 f32，无 batch 维）。
@@ -854,7 +794,7 @@ pub struct SampleState<'a> {
     pub video_shape: [usize; 4],
     pub audio: &'a [f32],
     pub audio_shape: [usize; 3],
-    /// 条件（顺序与 ConditionalLayout 的关键帧/参考列表一致）。
+    /// 参考条件（顺序与 ConditionalLayout 的参考列表一致）。
     pub conditions: &'a [ConditionView<'a>],
     /// refiner 产物（None = 由实现现算）。
     pub refiner: Option<&'a [f32]>,
@@ -993,55 +933,40 @@ impl HostReferenceSampler {
         }
         let text_tokens = state.context.len() / spec.text_dim;
 
-        // 条件 → 布局形状（关键帧 / 参考分开，顺序即注入顺序）。
-        let mut keyframes: Vec<KeyframeShape> = Vec::new();
         let mut references: Vec<ReferenceShape> = Vec::new();
+        // 条件 → 布局形状（顺序即注入顺序；管线不产生关键帧段）。
         for condition in state.conditions {
-            match condition.kind {
-                ConditionKind::Keyframe { frame_index } => {
-                    let latent_frames = condition.video.map(|(_, shape)| shape[1]).unwrap_or(0);
-                    keyframes.push(KeyframeShape {
-                        frame_index,
-                        latent_frames,
-                        audio_frames: condition.audio.map(|(_, shape)| shape[2]).unwrap_or(0),
-                    });
+            let (video, audio) = (condition.video, condition.audio);
+            let shape = match (video, audio) {
+                (Some((_, [_, frames, h, w])), Some((_, [_, _, a]))) => ReferenceShape::Video {
+                    latent_frames: frames,
+                    latent_height: h,
+                    latent_width: w,
+                    audio_frames: a,
+                },
+                (Some((_, [_, frames, h, w])), None) => {
+                    if frames != 1 {
+                        ReferenceShape::Video {
+                            latent_frames: frames,
+                            latent_height: h,
+                            latent_width: w,
+                            audio_frames: 0,
+                        }
+                    } else {
+                        ReferenceShape::Picture {
+                            latent_height: h,
+                            latent_width: w,
+                        }
+                    }
                 }
-                ConditionKind::Reference => {
-                    let (video, audio) = (condition.video, condition.audio);
-                    let shape = match (video, audio) {
-                        (Some((_, [_, frames, h, w])), Some((_, [_, _, a]))) => {
-                            ReferenceShape::Video {
-                                latent_frames: frames,
-                                latent_height: h,
-                                latent_width: w,
-                                audio_frames: a,
-                            }
-                        }
-                        (Some((_, [_, frames, h, w])), None) => {
-                            if frames != 1 {
-                                ReferenceShape::Video {
-                                    latent_frames: frames,
-                                    latent_height: h,
-                                    latent_width: w,
-                                    audio_frames: 0,
-                                }
-                            } else {
-                                ReferenceShape::Picture {
-                                    latent_height: h,
-                                    latent_width: w,
-                                }
-                            }
-                        }
-                        (None, Some((_, [_, _, a]))) => ReferenceShape::Audio { audio_frames: a },
-                        (None, None) => {
-                            return Err(Error::shape("参考条件缺少视频与音频 latent"));
-                        }
-                    };
-                    references.push(shape);
+                (None, Some((_, [_, _, a]))) => ReferenceShape::Audio { audio_frames: a },
+                (None, None) => {
+                    return Err(Error::shape("参考条件缺少视频与音频 latent"));
                 }
-            }
+            };
+            references.push(shape);
         }
-        let layout = ConditionalLayout::build(text_tokens, f, h, w, s, &keyframes, &references)?;
+        let layout = ConditionalLayout::build(text_tokens, f, h, w, s, &[], &references)?;
 
         let timesteps = ConditionalStepTimesteps::build(sigma, self.shift_video, self.shift_audio);
         let time_embedding = timesteps.time_embedding(
@@ -1064,26 +989,21 @@ impl HostReferenceSampler {
             _ => refine_text(weights, spec, state.context)?,
         };
 
-        // 逐段组装 hidden（顺序 = layout.segments；条件段行由段号 n 定位到
-        // conditions 中第 n 个关键帧/参考条件，与布局构造同源）。
+        // 逐段组装 hidden（顺序 = layout.segments；参考条件段行由段号 n
+        // 定位到 conditions 中第 n 个参考条件，与布局构造同源）。
         let mut sequence = Vec::with_capacity(layout.len() * hidden);
         for segment in &layout.segments {
             let segment_rows: Vec<f32> = match segment.kind {
                 ConditionSegmentKind::Text => text_states.clone(),
-                ConditionSegmentKind::KeyframeVideo(n) => {
-                    let (latent, shape) = condition_video(state, true, n)?;
-                    project_video(latent, shape[1], shape[2], shape[3], c, weights, spec)?
-                }
                 ConditionSegmentKind::ReferenceVideo(n) => {
-                    let (latent, shape) = condition_video(state, false, n)?;
+                    let (latent, shape) = condition_video(state, n)?;
                     project_video(latent, shape[1], shape[2], shape[3], c, weights, spec)?
                 }
-                ConditionSegmentKind::KeyframeAudio(n) => {
-                    let (latent, shape) = condition_audio(state, true, n)?;
-                    project_audio(latent, shape[2], audio_c, weights, spec)?
+                ConditionSegmentKind::KeyframeVideo(_) | ConditionSegmentKind::KeyframeAudio(_) => {
+                    return Err(Error::shape("布局含关键帧段，但管线只产生参考条件"));
                 }
                 ConditionSegmentKind::ReferenceAudio(n) => {
-                    let (latent, shape) = condition_audio(state, false, n)?;
+                    let (latent, shape) = condition_audio(state, n)?;
                     project_audio(latent, shape[2], audio_c, weights, spec)?
                 }
                 ConditionSegmentKind::Audio => {
@@ -1186,58 +1106,27 @@ impl HostReferenceSampler {
     }
 }
 
-/// 段号 → 状态条件（关键帧/参考分开计数，顺序即 conditions 顺序）。
-///
-/// 对应关系（布局构造同源）：`KeyframeVideo(n)`/`KeyframeAudio(n)` ↔
-/// 第 n 个关键帧条件；`ReferenceVideo(n)`/`ReferenceAudio(n)` ↔ 第 n 个
-/// 参考条件（独立音频参考没有视频 latent，但占用参考序号）。
-fn condition_of<'a>(
-    conditions: &'a [ConditionView<'a>],
-    is_keyframe: bool,
-    n: usize,
-) -> Option<&'a ConditionView<'a>> {
-    let mut seen = 0usize;
-    for condition in conditions {
-        let matches = match condition.kind {
-            ConditionKind::Keyframe { .. } => is_keyframe,
-            ConditionKind::Reference => !is_keyframe,
-        };
-        if matches {
-            if seen == n {
-                return Some(condition);
-            }
-            seen += 1;
-        }
-    }
-    None
-}
-
-/// 条件视频段 → latent（`KeyframeVideo(n)` / `ReferenceVideo(n)`）。
-fn condition_video<'a>(
-    state: &SampleState<'a>,
-    is_keyframe: bool,
-    n: usize,
-) -> Result<(&'a [f32], [usize; 4])> {
-    let label = if is_keyframe { "关键帧" } else { "参考" };
-    let condition = condition_of(state.conditions, is_keyframe, n)
-        .ok_or_else(|| Error::shape(format!("{label}条件 {n} 超出条件数量")))?;
+/// 段号 → 状态条件（`ReferenceVideo(n)` / `ReferenceAudio(n)` ↔ 第 n 个
+/// 参考条件；独立音频参考没有视频 latent，但占用参考序号。布局构造同源）。
+fn condition_video<'a>(state: &SampleState<'a>, n: usize) -> Result<(&'a [f32], [usize; 4])> {
+    let condition = state
+        .conditions
+        .get(n)
+        .ok_or_else(|| Error::shape(format!("参考条件 {n} 超出条件数量")))?;
     condition
         .video
-        .ok_or_else(|| Error::shape(format!("{label}条件 {n} 缺少视频 latent")))
+        .ok_or_else(|| Error::shape(format!("参考条件 {n} 缺少视频 latent")))
 }
 
-/// 条件音频段 → latent（`KeyframeAudio(n)` / `ReferenceAudio(n)`）。
-fn condition_audio<'a>(
-    state: &SampleState<'a>,
-    is_keyframe: bool,
-    n: usize,
-) -> Result<(&'a [f32], [usize; 3])> {
-    let label = if is_keyframe { "关键帧" } else { "参考" };
-    let condition = condition_of(state.conditions, is_keyframe, n)
-        .ok_or_else(|| Error::shape(format!("{label}条件 {n} 超出条件数量")))?;
+/// 条件音频段 → latent（`ReferenceAudio(n)`）。
+fn condition_audio<'a>(state: &SampleState<'a>, n: usize) -> Result<(&'a [f32], [usize; 3])> {
+    let condition = state
+        .conditions
+        .get(n)
+        .ok_or_else(|| Error::shape(format!("参考条件 {n} 超出条件数量")))?;
     condition
         .audio
-        .ok_or_else(|| Error::shape(format!("{label}条件 {n} 缺少音频 latent")))
+        .ok_or_else(|| Error::shape(format!("参考条件 {n} 缺少音频 latent")))
 }
 
 fn project_video(
@@ -1484,7 +1373,6 @@ pub struct WindowSummary {
 /// 条件 latent 产物（Encode 阶段交接给 Sample）。
 #[derive(Clone, Debug)]
 struct ConditionArtifact {
-    kind: ConditionKind,
     video: Option<(Vec<f32>, [usize; 4])>,
     audio: Option<(Vec<f32>, [usize; 3])>,
 }
@@ -1492,13 +1380,10 @@ struct ConditionArtifact {
 /// 视觉条件计划（Prompt 前置检查产出：画布 + 帧数）。
 #[derive(Clone, Debug)]
 struct VisualConditionPlan {
-    kind: ConditionKind,
     path: PathBuf,
     canvas: (usize, usize),
     /// 解码帧数（静图 = 1）。
     frames: usize,
-    /// 尾帧等比覆盖后居中裁切（首帧/参考素材直接拉伸）。
-    cover: bool,
 }
 
 /// 音频条件计划。
@@ -1856,7 +1741,7 @@ impl Executor {
         self
     }
 
-    /// 挂接视频 VAE GPU 编码后端（条件 latent；FL2VA/Ref2VA）。
+    /// 挂接视频 VAE GPU 编码后端（参考图片/剪辑的条件 latent）。
     pub fn with_gpu_video_encoder(mut self, backend: Box<dyn VideoEncoding>) -> Self {
         self.gpu_video_encoder = Some(backend);
         self
@@ -2094,44 +1979,13 @@ impl Executor {
 
     /// 条件计划（probe 素材 → 画布/帧数/样本数）。
     ///
-    /// 顺序（即条件产物顺序，与 DiT 布局条件序一致）：关键帧（首、尾）→
-    /// 参考素材（数组序，图与剪辑交错）；音轨随所属剪辑计划，独立音频
-    /// 按数组序追加。素材诊断：关键帧/图片/剪辑须有视频流，音轨/独立
-    /// 音频须有音频流（错误带路径）。
+    /// 顺序（即条件产物顺序，与 DiT 布局条件序一致）：参考素材（数组序，
+    /// 图与剪辑交错）；音轨随所属剪辑计划，独立音频按数组序追加。素材
+    /// 诊断：图片/剪辑须有视频流，音轨/独立音频须有音频流（错误带路径）。
     fn plan_conditions(&mut self) -> Result<()> {
         let grid = &self.request.grid;
         self.visual_plans.clear();
         self.audio_plans.clear();
-        for frame_index in self.request.keyframe_bindings() {
-            let path = if frame_index == 0 {
-                self.request
-                    .first_frame
-                    .as_ref()
-                    .map(|path| self.request.resolve(path))
-            } else {
-                self.request
-                    .last_frame
-                    .as_ref()
-                    .map(|path| self.request.resolve(path))
-            }
-            .ok_or_else(|| Error::spec("关键帧绑定缺失"))?;
-            let probe = demux::probe_media(&self.config.tool, &path)?;
-            if !probe.is_video || probe.width == 0 || probe.height == 0 {
-                return Err(
-                    Error::spec(format!("关键帧素材无视频画布: {}", path.display()))
-                        .with_path(path.display().to_string()),
-                );
-            }
-            // 首帧拉伸到目标画布；尾帧等比覆盖后居中裁切
-            // （PIPELINE「三种请求」FL2VA 行）。
-            self.visual_plans.push(VisualConditionPlan {
-                kind: ConditionKind::Keyframe { frame_index },
-                path,
-                canvas: (self.request.width, self.request.height),
-                frames: 1,
-                cover: frame_index != 0,
-            });
-        }
         for reference in &self.request.references {
             match reference {
                 Reference::Picture(path) => {
@@ -2152,11 +2006,9 @@ impl Executor {
                         self.request.height,
                     )?;
                     self.visual_plans.push(VisualConditionPlan {
-                        kind: ConditionKind::Reference,
                         path,
                         canvas,
                         frames: 1,
-                        cover: false,
                     });
                 }
                 Reference::Clip { video, soundtrack } => {
@@ -2174,11 +2026,9 @@ impl Executor {
                     // 参考视频：先限制目标长度再向下对齐 17k+5（少于 5 帧报错）。
                     let frames = demux::reference_frames(grid, probe.duration_secs)?;
                     self.visual_plans.push(VisualConditionPlan {
-                        kind: ConditionKind::Reference,
                         path: video_path,
                         canvas,
                         frames,
-                        cover: false,
                     });
                     if let Some(soundtrack) = soundtrack {
                         let soundtrack_path = self.request.resolve(soundtrack);
@@ -2229,7 +2079,7 @@ impl Executor {
             .len()
             .checked_div(self.config.sampler.spec().text_dim)
             .ok_or_else(|| Error::shape("context 元素数不是 text_dim 倍数"))?;
-        let (keyframes, references) = self.condition_layout_shapes()?;
+        let references = self.condition_layout_shapes()?;
         let grid = &self.request.grid;
         let layout = ConditionalLayout::build(
             text_tokens,
@@ -2237,7 +2087,7 @@ impl Executor {
             self.request.height / 16,
             self.request.width / 16,
             grid.audio_t,
-            &keyframes,
+            &[],
             &references,
         )?;
         self.token_total = layout.len();
@@ -2319,63 +2169,41 @@ impl Executor {
         Ok(requested)
     }
 
-    /// 条件布局形状（关键帧 + 参考，按交接产物顺序）。
-    fn condition_layout_shapes(&self) -> Result<(Vec<KeyframeShape>, Vec<ReferenceShape>)> {
-        let mut keyframes = Vec::new();
+    /// 参考布局形状（按交接产物顺序）。
+    fn condition_layout_shapes(&self) -> Result<Vec<ReferenceShape>> {
         let mut references = Vec::new();
         for artifact in &self.condition_artifacts {
-            match artifact.kind {
-                ConditionKind::Keyframe { frame_index } => {
-                    keyframes.push(KeyframeShape {
-                        frame_index,
-                        latent_frames: artifact
-                            .video
-                            .as_ref()
-                            .map(|(_, shape)| shape[1])
-                            .unwrap_or(0),
-                        audio_frames: artifact
-                            .audio
-                            .as_ref()
-                            .map(|(_, shape)| shape[2])
-                            .unwrap_or(0),
-                    });
+            let (video, audio) = (&artifact.video, &artifact.audio);
+            let shape = match (video, audio) {
+                (Some((_, [_, frames, h, w])), Some((_, [_, _, a]))) => ReferenceShape::Video {
+                    latent_frames: *frames,
+                    latent_height: *h,
+                    latent_width: *w,
+                    audio_frames: *a,
+                },
+                (Some((_, [_, frames, h, w])), None) => {
+                    if *frames != 1 {
+                        ReferenceShape::Video {
+                            latent_frames: *frames,
+                            latent_height: *h,
+                            latent_width: *w,
+                            audio_frames: 0,
+                        }
+                    } else {
+                        ReferenceShape::Picture {
+                            latent_height: *h,
+                            latent_width: *w,
+                        }
+                    }
                 }
-                ConditionKind::Reference => {
-                    let (video, audio) = (&artifact.video, &artifact.audio);
-                    let shape = match (video, audio) {
-                        (Some((_, [_, frames, h, w])), Some((_, [_, _, a]))) => {
-                            ReferenceShape::Video {
-                                latent_frames: *frames,
-                                latent_height: *h,
-                                latent_width: *w,
-                                audio_frames: *a,
-                            }
-                        }
-                        (Some((_, [_, frames, h, w])), None) => {
-                            if *frames != 1 {
-                                ReferenceShape::Video {
-                                    latent_frames: *frames,
-                                    latent_height: *h,
-                                    latent_width: *w,
-                                    audio_frames: 0,
-                                }
-                            } else {
-                                ReferenceShape::Picture {
-                                    latent_height: *h,
-                                    latent_width: *w,
-                                }
-                            }
-                        }
-                        (None, Some((_, [_, _, a]))) => ReferenceShape::Audio { audio_frames: *a },
-                        (None, None) => {
-                            return Err(Error::shape("参考条件缺少视频与音频 latent"));
-                        }
-                    };
-                    references.push(shape);
+                (None, Some((_, [_, _, a]))) => ReferenceShape::Audio { audio_frames: *a },
+                (None, None) => {
+                    return Err(Error::shape("参考条件缺少视频与音频 latent"));
                 }
-            }
+            };
+            references.push(shape);
         }
-        Ok((keyframes, references))
+        Ok(references)
     }
 
     #[cfg(feature = "sm70")]
@@ -2467,14 +2295,13 @@ impl Executor {
         for plan in self.visual_plans.clone() {
             pixel_buffers.push(self.demux_video(&plan)?);
         }
-        let mut keyframe_inputs: Vec<PictureInput> = Vec::new();
         let mut picture_inputs: Vec<PictureInput> = Vec::new();
         let mut video_inputs: Vec<VideoInput> = Vec::new();
         // 先建参考视频切片（借 pixel_buffers），再建输入视图：
         // VideoInput.frames 是 &'a [&'a [f32]]，不能向同一缓冲 push 时持旧借用。
         let mut clip_slices: Vec<Vec<&[f32]>> = Vec::new();
         for (index, plan) in self.visual_plans.iter().enumerate() {
-            if matches!(plan.kind, ConditionKind::Reference) && plan.frames > 1 {
+            if plan.frames > 1 {
                 let frames = &pixel_buffers[index];
                 clip_slices.push(frames.iter().map(|frame| frame.as_slice()).collect());
             }
@@ -2482,42 +2309,28 @@ impl Executor {
         let mut clip_index = 0;
         for (index, plan) in self.visual_plans.iter().enumerate() {
             let frames = &pixel_buffers[index];
-            match plan.kind {
-                ConditionKind::Keyframe { frame_index } => {
-                    keyframe_inputs.push(PictureInput {
-                        width: plan.canvas.0,
-                        height: plan.canvas.1,
-                        pixels: &frames[0],
-                        frame_index,
-                    });
-                }
-                ConditionKind::Reference => {
-                    if plan.frames == 1 {
-                        picture_inputs.push(PictureInput {
-                            width: plan.canvas.0,
-                            height: plan.canvas.1,
-                            pixels: &frames[0],
-                            frame_index: 0,
-                        });
-                    } else {
-                        let slices = &clip_slices[clip_index];
-                        clip_index += 1;
-                        video_inputs.push(VideoInput {
-                            width: plan.canvas.0,
-                            height: plan.canvas.1,
-                            frames: slices,
-                            has_soundtrack: self.audio_plans.iter().any(|a| a.slot == Some(index)),
-                        });
-                    }
-                }
+            if plan.frames == 1 {
+                picture_inputs.push(PictureInput {
+                    width: plan.canvas.0,
+                    height: plan.canvas.1,
+                    pixels: &frames[0],
+                    frame_index: 0,
+                });
+            } else {
+                let slices = &clip_slices[clip_index];
+                clip_index += 1;
+                video_inputs.push(VideoInput {
+                    width: plan.canvas.0,
+                    height: plan.canvas.1,
+                    frames: slices,
+                    has_soundtrack: self.audio_plans.iter().any(|a| a.slot == Some(index)),
+                });
             }
         }
-        // 素材顺序：关键帧图在前、参考图在后 → 参考视频 → 独立音频（计数）；
+        // 素材顺序：参考图 → 参考视频 → 独立音频（计数）；
         // 音轨标签随视频素材（h3_prompt 统一编号，音轨在视频标签之前）。
-        let has_visual =
-            !keyframe_inputs.is_empty() || !picture_inputs.is_empty() || !video_inputs.is_empty();
-        let pictures: Vec<PictureInput> =
-            keyframe_inputs.into_iter().chain(picture_inputs).collect();
+        let has_visual = !picture_inputs.is_empty() || !video_inputs.is_empty();
+        let pictures = picture_inputs;
         let audios = self
             .audio_plans
             .iter()
@@ -2623,7 +2436,7 @@ impl Executor {
     /// （静图 1 帧；剪辑 = 17k+5 对齐帧数）。
     fn demux_video(&mut self, plan: &VisualConditionPlan) -> Result<Vec<Vec<f32>>> {
         let frames = plan.frames;
-        let cache_key = format!("{}:{:?}:{}", plan.path.display(), plan.canvas, plan.cover);
+        let cache_key = format!("{}:{:?}", plan.path.display(), plan.canvas);
         if let Some(cached) = self.decoded_pixels.get(&cache_key) {
             if cached.len() >= frames {
                 return Ok(cached[..frames].to_vec());
@@ -2638,7 +2451,6 @@ impl Executor {
             height: plan.canvas.1,
             max_frames: frames,
             still: frames == 1,
-            cover: plan.cover,
         };
         self.config.tool.run_ffmpeg(&demux_plan.args())?;
         let bytes = std::fs::read(&out).map_err(|error| {
@@ -2779,7 +2591,6 @@ impl Executor {
             };
             require_finite("条件视频 latent", &latent)?;
             artifacts.push(ConditionArtifact {
-                kind: plan.kind,
                 video: Some((latent, shape)),
                 audio: None,
             });
@@ -2893,11 +2704,10 @@ impl Executor {
             };
             require_finite("条件音频 latent", &latent)?;
             // 音轨挂到计划登记的剪辑产物；独立音频按数组序追加（DiT 布局
-            // 参考条件序号 = 产物顺序，见 condition_of）。
+            // 参考条件序号 = 产物顺序）。
             match plan.slot {
                 Some(slot) => self.condition_artifacts[slot].audio = Some((latent, shape)),
                 None => self.condition_artifacts.push(ConditionArtifact {
-                    kind: ConditionKind::Reference,
                     video: None,
                     audio: Some((latent, shape)),
                 }),
@@ -2948,7 +2758,6 @@ impl Executor {
         let mut conditions: Vec<ConditionView> = Vec::new();
         for artifact in &self.condition_artifacts {
             conditions.push(ConditionView {
-                kind: artifact.kind,
                 video: artifact
                     .video
                     .as_ref()
@@ -2961,10 +2770,10 @@ impl Executor {
         }
 
         // refiner。
-        let (keys, refs) = self.condition_layout_shapes()?;
+        let refs = self.condition_layout_shapes()?;
         self.config.sampler.prepare_conditions(
             &conditions,
-            &keys,
+            &[],
             &refs,
             self.tags.as_deref().unwrap_or_default(),
             self.request.seed,
@@ -3084,8 +2893,7 @@ impl Executor {
     /// 基于各窗输出 latent）→ 线性斜坡权重融合（`window::assemble`，
     /// 语义边界规则经 `self.boundaries` 生效）→ 完整 latent 交接给 Decode。
     ///
-    /// 当前实现把完整条件集注入每窗；关键帧的按窗重新锚定和参考剪辑的
-    /// 时间子段裁剪尚未启用。
+    /// 当前实现把完整条件集注入每窗；参考剪辑的时间子段裁剪尚未启用。
     ///
     /// 资源口径：precheck_sample 按最大子窗规划设备工作区；结束统一 release_all。
     fn run_sample_windowed(&mut self, plan: &WindowPlan) -> Result<()> {
@@ -3105,7 +2913,6 @@ impl Executor {
         let mut conditions: Vec<ConditionView> = Vec::new();
         for artifact in &self.condition_artifacts {
             conditions.push(ConditionView {
-                kind: artifact.kind,
                 video: artifact
                     .video
                     .as_ref()
@@ -3119,10 +2926,10 @@ impl Executor {
 
         // refiner
         // 后续窗复用同一产物，不重算）。
-        let (keys, refs) = self.condition_layout_shapes()?;
+        let refs = self.condition_layout_shapes()?;
         self.config.sampler.prepare_conditions(
             &conditions,
-            &keys,
+            &[],
             &refs,
             self.tags.as_deref().unwrap_or_default(),
             self.request.seed,
@@ -3156,7 +2963,7 @@ impl Executor {
         let schedule = Schedule::uniform(self.request.steps, shift_video, shift_audio);
         self.sigma_video = schedule.video.clone();
 
-        let (keyframes, references) = self.condition_layout_shapes()?;
+        let references = self.condition_layout_shapes()?;
         let window_count = plan.window_count();
         let mut window_latents: Vec<(Vec<f32>, Vec<f32>)> = Vec::with_capacity(window_count);
         let mut window_summaries: Vec<WindowSummary> = Vec::with_capacity(window_count);
@@ -3194,7 +3001,7 @@ impl Executor {
                 latent_h,
                 latent_w,
                 sub.audio_t,
-                &keyframes,
+                &[],
                 &references,
             )?;
             window_summaries.push(WindowSummary {

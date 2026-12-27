@@ -1,12 +1,12 @@
-//! 四款目标机 Turbo 的 4/8 步完整预设。
+//! 已登记 Turbo 的 4/8 步完整预设。
 //!
 //! 每套预设绑定家族、底模、适配器、步数、强度、σ 网格、视频/音频 shift、
 //! 求解器与引导方式（LoRA 规则“兼容与调度”：加速配置还要绑定 sigma 网格、
 //! 视频与音频 shift、求解器、引导方式及强度；步数校验只是一道门槛）。
-//! 四款 Turbo 分别绑定家族与步数（4/4/8/4），对照 `lora::Turbo::validate`。
+//! 两款 Turbo 分别绑定家族与步数（4/8），对照 `lora::Turbo::validate`。
 //!
 //! - `TurboPreset::load`：从 catalog/v100.json 读该适配器的
-//!   family/steps/scale_mode 构造预设；强度默认 1.0（可配——8 步 FL 适配器
+//!   family/steps/scale_mode 构造预设；强度默认 1.0（可配——8 步 Ref2VA 适配器
 //!   服务器组合曾用 0.75，仅作可配示例值，标注“服务器组合线索，非默认”）；
 //! - σ 网格沿用均匀网格
 //!   与 Euler 作为对照”），结构上可替换为“明确给出的蒸馏网格”
@@ -93,8 +93,8 @@ impl TurboPreset {
     /// 从 catalog 读适配器 `rel_path` 的 family/steps/scale_mode 构造预设。
     ///
     /// 绑定核对：catalog 条目的 (family, steps) 必须匹配 `turbo` 的期望
-    /// （即 `lora::Turbo::validate`），否则报 Spec 错误。catalog 无法区分
-    /// 两款 4 步 FL 适配器（v1.0/v1.1），故 `turbo` 由调用方显式传入。
+    /// （即 `lora::Turbo::validate`），否则报 Spec 错误。`turbo` 由调用方
+    /// 显式传入。
     /// 网格为均匀网格
     /// `with_grid` 覆盖）；强度默认 1.0；求解器默认 Euler；引导默认单路。
     ///
@@ -103,7 +103,7 @@ impl TurboPreset {
     pub fn load(catalog: &Catalog, turbo: Turbo, rel_path: &str) -> Result<Self> {
         let entry = catalog.entry(rel_path).ok_or_else(|| {
             Error::spec(format!(
-                "适配器 {rel_path} 未登记在 catalog（仅匹配已知四款 Turbo，禁止静默忽略）"
+                "适配器 {rel_path} 未登记在 catalog（仅匹配已登记 Turbo，禁止静默忽略）"
             ))
         })?;
         turbo.validate(entry.family, entry.steps)?;
@@ -136,7 +136,7 @@ impl TurboPreset {
         Ok(self)
     }
 
-    /// LoRA 强度（默认 1.0；8 步 FL 示例可使用 0.75）。
+    /// LoRA 强度（默认 1.0；8 步 Ref2VA 示例可使用 0.75）。
     pub fn with_strength(mut self, strength: f32) -> Self {
         self.strength = strength;
         self

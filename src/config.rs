@@ -433,7 +433,7 @@ impl ModelSpec {
             .collect();
         unclassified.sort();
 
-        // 仅凭头识别清单 1/4 号的主干投影三元组。不能仅凭后缀放行 U8，
+        // 仅凭头识别清单 3 号的主干投影三元组。不能仅凭后缀放行 U8，
         // 也不在 inspect 时读取数据区；量化描述内容和 scale 数值仍由 Loader 校验。
         let mut quant_keys = HashSet::new();
         for layer in 0..layers {

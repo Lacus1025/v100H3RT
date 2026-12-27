@@ -6,7 +6,7 @@
 //!   未登记键、非有限值、未知缩放约定、跨家族；
 //! - 分片融合：四卡 `fuse_rank` 重组与未分片 f32 参考
 //!   $W' = W + gBA$ 的 f16 位模式逐位一致（分段行/列分片、非整齐 rank
-//!   r=15/r=98、零强度、baked 与 alpha 两种缩放）；
+//!   r=6/r=102、零强度、baked 与 alpha 两种缩放）；
 //! - 生命周期：A→B→无适配器→A 可重复切换、失败代次释放后重载成功、
 //!   refiner 失效而提示词代次不变、缓存键与驱逐；
 //! - 确定性：固定基模 + 固定 LoRA，两次 fuse 逐位相同。
@@ -31,14 +31,11 @@ use v100h3rt::weights::load::{f16_to_f32_bits, f32_to_f16_bits};
 use v100h3rt::weights::shard::ShardPlan;
 
 const CATALOG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/catalog/v100.json");
+/// 4 步 Ref2VA Turbo（baked 缩放；rank 非整齐）。
 const BAKED_REL: &str =
-    "loras/minimax_h3_fl2v_turbo_4step_v1.0_768p_comfyui_resized_avg_rank_21_bf16.safetensors";
-const BAKED2_REL: &str =
-    "loras/minimax_h3_fl2v_turbo_4step_v1.1_768p_comfyui_resized_avg_rank_64_bf16.safetensors";
-const ALPHA_REL: &str = "loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors";
-const REF_REL: &str =
     "loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_resized_avg_rank_21_bf16.safetensors";
-const REF8_REL: &str = "loras/minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors";
+/// 8 步 Ref2VA Turbo（alpha/rank 缩放）。
+const ALPHA_REL: &str = "loras/minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors";
 
 /// TP4 可整除的小底模维度（hidden 16、inner 8、ffn 8）。
 fn tiny_spec() -> ShardSpec {
@@ -323,27 +320,18 @@ fn without_target(
 #[test]
 fn catalog_pins_registered_adapters() {
     let catalog = catalog();
-    assert_eq!(catalog.entries().len(), 5);
+    assert_eq!(catalog.entries().len(), 2);
 
     let cases = [
-        (BAKED_REL, ScaleMode::Baked, Family::Fl2va, 4, Turbo::Fl4V10),
         (
-            BAKED2_REL,
+            BAKED_REL,
             ScaleMode::Baked,
-            Family::Fl2va,
+            Family::Ref2va,
             4,
-            Turbo::Fl4V11,
+            Turbo::Ref4V01,
         ),
         (
             ALPHA_REL,
-            ScaleMode::AlphaOverRank,
-            Family::Fl2va,
-            8,
-            Turbo::Fl8V10,
-        ),
-        (REF_REL, ScaleMode::Baked, Family::Ref2va, 4, Turbo::Ref4V01),
-        (
-            REF8_REL,
             ScaleMode::AlphaOverRank,
             Family::Ref2va,
             8,
@@ -360,12 +348,12 @@ fn catalog_pins_registered_adapters() {
     }
 
     let baked = catalog.entry(BAKED_REL).unwrap();
-    // 非整齐 rank：2..94，含 15。
+    // 非整齐 rank：2..176，含 15（blocks.16.mlp.fc1）。
     let ranks: Vec<usize> = baked.rank_by_target().map(|(_, r)| r).collect();
     assert_eq!(ranks.iter().min().copied().unwrap(), 2);
     assert!(ranks.contains(&15));
-    assert_eq!(ranks.iter().max().copied().unwrap(), 94);
-    assert_eq!(baked.rank(&Target::main(0, Proj::QkvProj).unwrap()), 15);
+    assert_eq!(ranks.iter().max().copied().unwrap(), 176);
+    assert_eq!(baked.rank(&Target::main(0, Proj::QkvProj).unwrap()), 6);
     // 含 refiner 两层（rank 取自 catalog，不臆断具体值）。
     let ref_rank = baked.rank(&Target::refiner(1, Proj::Fc2).unwrap());
     assert!(ref_rank >= 1 && ranks.contains(&ref_rank));
@@ -402,7 +390,7 @@ fn parse_baked_full_coverage() {
         );
         assert_eq!(meta.alpha_for(&target), None);
     }
-    meta.validate(Family::Fl2va, Turbo::Fl4V10).unwrap();
+    meta.validate(Family::Ref2va, Turbo::Ref4V01).unwrap();
 }
 
 #[test]
@@ -461,19 +449,19 @@ fn parse_rank_mismatch_diagnostic() {
     let spec = tiny_spec();
     let target = Target::main(0, Proj::QkvProj).unwrap();
     let expected = entry.rank(&target);
-    assert_eq!(expected, 15);
+    assert_eq!(expected, 6);
 
-    // A 行数 16（catalog 期望 15）。
+    // A 行数 7（catalog 期望 6）。
     let (n, _k) = spec.global(&target);
     let mut tensors = base_tensors_of(entry, &spec);
     let name_a = format!("diffusion_model.{}.lora_A.weight", target.name());
     let name_b = format!("diffusion_model.{}.lora_B.weight", target.name());
     for (key, _, shape) in &mut tensors {
         if *key == name_a {
-            *shape = vec![16, 16];
+            *shape = vec![7, 16];
         }
         if *key == name_b {
-            *shape = vec![n, 16];
+            *shape = vec![n, 7];
         }
     }
     let base = dir("lora-mut");
@@ -484,7 +472,7 @@ fn parse_rank_mismatch_diagnostic() {
     assert_eq!(error.kind(), Kind::Spec);
     assert_eq!(error.key(), Some(target.name().as_str()));
     assert!(
-        error.detail().contains("期望 rank 15") && error.detail().contains("实际 A 行数 16"),
+        error.detail().contains("期望 rank 6") && error.detail().contains("实际 A 行数 7"),
         "诊断须带期望/实际 rank：{}",
         error
     );
@@ -582,7 +570,7 @@ fn parse_unknown_scaling_rejected() {
         .map(|(t, r)| format!("\"{}\":{r}", t.name()))
         .collect();
     let text = format!(
-        "{{\"root\":\"synthetic\",\"files\":[{{\"path\":\"{BAKED_REL}\",\"rank_by_target\":{{{}}},\"scale_mode\":\"mystery\",\"family\":\"fl2va\",\"steps\":4}}]}}",
+        "{{\"root\":\"synthetic\",\"files\":[{{\"path\":\"{BAKED_REL}\",\"rank_by_target\":{{{}}},\"scale_mode\":\"mystery\",\"family\":\"ref2va\",\"steps\":4}}]}}",
         rank_json.join(",")
     );
     let base = dir("lora-mut");
@@ -594,22 +582,26 @@ fn parse_unknown_scaling_rejected() {
 }
 
 #[test]
-fn parse_cross_family_rejected() {
-    let (_, fl_meta, _, _) = meta_for("t-family-fl", BAKED_REL);
-    let error = fl_meta
+fn parse_steps_mismatch_rejected() {
+    let (_, baked_meta, _, _) = meta_for("t-steps-baked", BAKED_REL);
+    let (_, alpha_meta, _, _) = meta_for("t-steps-alpha", ALPHA_REL);
+
+    // 4 步适配器 + 8 步 Turbo → 步数不符。
+    let error = baked_meta
+        .validate(Family::Ref2va, Turbo::Ref8V11)
+        .unwrap_err();
+    assert_eq!(error.kind(), Kind::Spec);
+    assert!(error.detail().contains("步数不匹配"), "{error}");
+
+    // 8 步适配器 + 4 步 Turbo → 步数不符。
+    let error = alpha_meta
         .validate(Family::Ref2va, Turbo::Ref4V01)
         .unwrap_err();
     assert_eq!(error.kind(), Kind::Spec);
-    assert!(error.detail().contains("家族不符"), "{error}");
 
-    // 家族对但步数不对。
-    let error = fl_meta.validate(Family::Fl2va, Turbo::Fl8V10).unwrap_err();
-    assert_eq!(error.kind(), Kind::Spec);
-
-    let (_, ref_meta, _, _) = meta_for("t-family-ref", REF_REL);
-    ref_meta.validate(Family::Ref2va, Turbo::Ref4V01).unwrap();
-    let error = ref_meta.validate(Family::Fl2va, Turbo::Fl4V10).unwrap_err();
-    assert_eq!(error.kind(), Kind::Spec);
+    // 一致。
+    baked_meta.validate(Family::Ref2va, Turbo::Ref4V01).unwrap();
+    alpha_meta.validate(Family::Ref2va, Turbo::Ref8V11).unwrap();
 }
 
 #[test]
@@ -709,7 +701,7 @@ fn fuse_equivalence(tag: &str, rel: &str, target: &Target, strength: f32, scalin
 
 #[test]
 fn fuse_equivalence_all_projectors_baked() {
-    // 覆盖分段行（qkv r=15 非整齐、fc1）与列分片（out_proj、fc2）。
+    // 覆盖分段行（qkv r=6 非整齐、fc1）与列分片（out_proj、fc2 r=102）。
     let t = |proj: Proj, layer: usize| Target::main(layer, proj).unwrap();
     fuse_equivalence(
         "t-fuse-0",
@@ -737,13 +729,13 @@ fn fuse_equivalence_all_projectors_baked() {
 }
 
 #[test]
-fn fuse_equivalence_uneven_rank_98() {
-    // v1.1：qkv blocks.0 rank 98（非整齐）。
+fn fuse_equivalence_uneven_rank_6() {
+    // 4 步组：qkv blocks.0 rank 6（非整齐，不可被 4 整除）。
     let catalog = catalog();
-    let entry = catalog.entry(BAKED2_REL).unwrap();
+    let entry = catalog.entry(BAKED_REL).unwrap();
     let target = Target::main(0, Proj::QkvProj).unwrap();
-    assert_eq!(entry.rank(&target), 98);
-    fuse_equivalence("t-fuse-98", BAKED2_REL, &target, 1.0, Scaling::Baked);
+    assert_eq!(entry.rank(&target), 6);
+    fuse_equivalence("t-fuse-6", BAKED_REL, &target, 1.0, Scaling::Baked);
 }
 
 #[test]
@@ -1492,7 +1484,7 @@ fn execute_switch_generation_flow_and_rollback() {
     let mut cache = GenerationCache::new(base_fp, &plan);
 
     let (_ia, meta_a, _pa, spec) = meta_for("t-exec-a", BAKED_REL);
-    let (_ib, meta_b, _pb, _spec2) = meta_for("t-exec-b", BAKED2_REL);
+    let (_ib, meta_b, _pb, _spec2) = meta_for("t-exec-b", ALPHA_REL);
     let tensors_a = load_turbo(&_ia, &meta_a).unwrap();
     let tensors_b = load_turbo(&_ib, &meta_b).unwrap();
     assert_eq!(tensors_a.len(), all_targets().len());

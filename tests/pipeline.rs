@@ -61,10 +61,8 @@ fn dynamic_rank_is_not_training_rank() {
 fn turbo_family_and_steps_are_bound() {
     assert!(Turbo::Ref4V01.validate(Family::Ref2va, 4).is_ok());
     assert!(Turbo::Ref8V11.validate(Family::Ref2va, 8).is_ok());
-    assert!(Turbo::Ref8V11.validate(Family::Fl2va, 8).is_err());
     assert!(Turbo::Ref8V11.validate(Family::Ref2va, 4).is_err());
-    assert!(Turbo::Fl4V11.validate(Family::Ref2va, 4).is_err());
-    assert!(Turbo::Fl8V10.validate(Family::Fl2va, 4).is_err());
+    assert!(Turbo::Ref4V01.validate(Family::Ref2va, 8).is_err());
 }
 #[test]
 fn input_vaes_are_optional() {
@@ -103,9 +101,9 @@ use v100h3rt::lora::parse::Catalog;
 use v100h3rt::media::tool::FfmpegTool;
 use v100h3rt::pipeline::Reference;
 use v100h3rt::pipeline::execute::{
-    AudioDecoding, AudioEncoding, CacheHooks, CacheKey, CacheSlot, ConditionKind, ConditionView,
-    Executor, ExecutorConfig, GenerateRequest, HostReferenceSampler, MissHooks, Mode, SampleState,
-    Sampler, SplitMix64, VideoDecoding, VideoEncoding, init_latents,
+    AudioDecoding, AudioEncoding, CacheHooks, CacheKey, CacheSlot, ConditionView, Executor,
+    ExecutorConfig, GenerateRequest, HostReferenceSampler, MissHooks, Mode, SampleState, Sampler,
+    SplitMix64, VideoDecoding, VideoEncoding, init_latents,
 };
 use v100h3rt::pipeline::prompt::{PictureInput, PromptHost, PromptJob};
 use v100h3rt::text::bpe::{IMAGE_PAD, LabelSpec, Tokenizer, h3_prompt};
@@ -679,7 +677,7 @@ fn write_t2va_request(base: &Path, seed: u64) -> PathBuf {
 fn write_t2va_request_named(base: &Path, name: &str, seed: u64) -> PathBuf {
     let models = models_json().replace("\"models\": ", ", \"models\": ");
     let body = concat!(
-        "{ \"family\": \"fl2va\", \"prompt\": \"测试提示词。\", \"width\": 32, \"height\": 32, ",
+        "{ \"family\": \"ref2va\", \"prompt\": \"测试提示词。\", \"width\": 32, \"height\": 32, ",
         "\"frames\": 24, \"seed\": "
     )
     .to_owned()
@@ -691,19 +689,19 @@ fn write_t2va_request_named(base: &Path, name: &str, seed: u64) -> PathBuf {
     path
 }
 
-/// 写 FL 请求（首尾帧，32×32 / 24 帧）。
-fn write_fl_request(base: &Path, seed: u64) -> PathBuf {
+/// 写单参考图请求（32×32 / 24 帧 → 网格 39/12/65；1 图，无音频）。
+fn write_pic_request(base: &Path, seed: u64) -> PathBuf {
     let models = models_json().replace("\"models\": ", ", \"models\": ");
     let body = concat!(
-        "{ \"family\": \"fl2va\", \"prompt\": \"测试提示词。\", \"width\": 32, \"height\": 32, ",
+        "{ \"family\": \"ref2va\", \"prompt\": \"测试提示词。\", \"width\": 32, \"height\": 32, ",
         "\"frames\": 24, \"seed\": "
     )
     .to_owned()
         + &seed.to_string()
         + &models
-        + ", \"steps\": 2, \"first_frame\": \"start.png\", \"last_frame\": \"end.png\", "
+        + ", \"steps\": 2, \"references\": [{\"picture\": \"scene.png\"}], "
         + "\"output\": \"out.mp4\" }";
-    let path = base.join("fl.json");
+    let path = base.join("pic.json");
     std::fs::write(&path, body).unwrap();
     path
 }
@@ -739,24 +737,22 @@ fn ffmpeg_available() -> bool {
     true
 }
 
-/// 用 lavfi 生成 FL 素材（start/end 单帧 PNG 32×32）。
-fn make_fl_media(base: &Path) {
+/// 用 lavfi 生成单帧参考图（scene.png 32×32）。
+fn make_pic_media(base: &Path) {
     let tool = FfmpegTool::default_paths();
-    for name in ["start.png", "end.png"] {
-        let args = vec![
-            "-v".to_owned(),
-            "error".to_owned(),
-            "-y".to_owned(),
-            "-f".to_owned(),
-            "lavfi".to_owned(),
-            "-i".to_owned(),
-            "color=c=gray:s=32x32:r=24".to_owned(),
-            "-frames:v".to_owned(),
-            "1".to_owned(),
-            base.join(name).display().to_string(),
-        ];
-        tool.run_ffmpeg(&args).unwrap();
-    }
+    let args = vec![
+        "-v".to_owned(),
+        "error".to_owned(),
+        "-y".to_owned(),
+        "-f".to_owned(),
+        "lavfi".to_owned(),
+        "-i".to_owned(),
+        "color=c=gray:s=32x32:r=24".to_owned(),
+        "-frames:v".to_owned(),
+        "1".to_owned(),
+        base.join("scene.png").display().to_string(),
+    ];
+    tool.run_ffmpeg(&args).unwrap();
 }
 
 // ---------------- 几何与时间 ----------------
@@ -852,36 +848,9 @@ fn request_parse_reference_json_pins() {
     assert_eq!(request.reference_counts(), (1, 1, 1));
     assert_eq!(request.mode(), Mode::Reference);
     assert!(request.has_visual() && request.has_audio());
-    assert_eq!(request.keyframe_bindings(), Vec::<usize>::new());
     assert_eq!(request.grid, Grid::target(1344, 768, 120).unwrap());
     assert_eq!(request.output, std::path::PathBuf::from("reference.mp4"));
     // turbo 与真实 catalog 核对通过（ref2va / 4 步）。
-    let catalog = Catalog::load(Path::new(CATALOG)).unwrap();
-    request.validate_turbo(&catalog).unwrap();
-}
-
-#[test]
-fn request_parse_first_last_json_pins() {
-    let request = GenerateRequest::read(&examples_request("first-last.json")).unwrap();
-    assert_eq!(request.family, Family::Fl2va);
-    assert_eq!(
-        (request.width, request.height, request.frames_req),
-        (1344, 768, 120)
-    );
-    assert_eq!(request.mode(), Mode::FirstLast);
-    // 关键帧绑定：第 0 帧 + 最后一帧（124-1）。
-    assert_eq!(request.keyframe_bindings(), vec![0, 123]);
-    assert_eq!(
-        request.first_frame.as_deref(),
-        Some(std::path::Path::new("media/start.png"))
-    );
-    assert_eq!(
-        request.last_frame.as_deref(),
-        Some(std::path::Path::new("media/end.png"))
-    );
-    assert!(request.references.is_empty());
-    assert!(request.has_visual() && !request.has_audio());
-    // turbo 核对（fl2va / 4 步）。
     let catalog = Catalog::load(Path::new(CATALOG)).unwrap();
     request.validate_turbo(&catalog).unwrap();
 }
@@ -892,22 +861,7 @@ fn write_json(base: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
-fn minimal_request_body(mutations: &str) -> String {
-    let base = concat!(
-        "{ \"family\": \"fl2va\", \"prompt\": \"p\", \"width\": 32, \"height\": 32, ",
-        "\"frames\": 24, \"seed\": 1, \"steps\": 2, "
-    )
-    .to_owned();
-    let models = concat!(
-        "\"models\": {\"dit\": \"d\", \"text\": \"t\", \"video_vae\": \"v\", \"audio_vae\": \"a\"}, ",
-        "\"output\": \"o.mp4\" }"
-    )
-    .to_owned();
-    base + mutations + &models
-}
-
-/// 最小 ref2va 请求体（素材上限核对只在 ref2va 家族下做；
-/// fl2va 会先报跨家族混用）。
+/// 最小 ref2va 请求体（诊断核对用）。
 fn ref2va_request_body(mutations: &str) -> String {
     let base = concat!(
         "{ \"family\": \"ref2va\", \"prompt\": \"p\", \"width\": 32, \"height\": 32, ",
@@ -978,46 +932,23 @@ fn request_parse_limit_diagnostics() {
 }
 
 #[test]
-fn request_parse_rejects_cross_family_and_bad_fields() {
+fn request_parse_rejects_bad_fields() {
     let base = dir("request-reject");
-    // fl2va + references → 跨家族混用。
-    let path = write_json(
-        &base,
-        "mix1.json",
-        &minimal_request_body("\"references\": [{\"picture\": \"p.png\"}], "),
-    );
-    let error = GenerateRequest::read(&path).unwrap_err();
-    assert_eq!(error.kind(), Kind::Spec);
-    assert!(error.to_string().contains("跨家族混用"), "{error}");
-    // ref2va + first_frame → 跨家族混用。
-    let path = write_json(
-        &base,
-        "mix2.json",
-        &concat!(
-            "{ \"family\": \"ref2va\", \"prompt\": \"p\", \"width\": 32, \"height\": 32, ",
-            "\"frames\": 24, \"seed\": 1, \"steps\": 2, ",
-            "\"models\": {\"dit\": \"d\", \"text\": \"t\", \"video_vae\": \"v\", \"audio_vae\": \"a\"}, ",
-            "\"first_frame\": \"f.png\", \"output\": \"o.mp4\" }"
-        )
-        .to_string(),
-    );
-    let error = GenerateRequest::read(&path).unwrap_err();
-    assert!(error.to_string().contains("跨家族混用"), "{error}");
     // 未知顶层字段。
     let path = write_json(
         &base,
         "unknown.json",
-        &minimal_request_body("\"mystery\": 1, "),
+        &ref2va_request_body("\"mystery\": 1, "),
     );
     let error = GenerateRequest::read(&path).unwrap_err();
     assert!(error.to_string().contains("未知请求字段"), "{error}");
     // 缺失必需字段（output）。
-    let body = minimal_request_body("").replacen(", \"output\": \"o.mp4\" }", " }", 1);
+    let body = ref2va_request_body("").replacen(", \"output\": \"o.mp4\" }", " }", 1);
     let path = write_json(&base, "missing.json", &body);
     let error = GenerateRequest::read(&path).unwrap_err();
     assert!(error.to_string().contains("缺少请求字段 output"), "{error}");
     // steps = 0。
-    let body = minimal_request_body("").replacen("\"steps\": 2", "\"steps\": 0", 1);
+    let body = ref2va_request_body("").replacen("\"steps\": 2", "\"steps\": 0", 1);
     let path = write_json(&base, "steps0.json", &body);
     assert!(GenerateRequest::read(&path).is_err());
     // turbo 强度非有限/非正。
@@ -1025,7 +956,7 @@ fn request_parse_rejects_cross_family_and_bad_fields() {
         let path = write_json(
             &base,
             &format!("turbo-{strength}.json"),
-            &minimal_request_body(&format!(
+            &ref2va_request_body(&format!(
                 "\"turbo\": {{\"path\": \"l.safetensors\", \"strength\": {strength}}}, "
             )),
         );
@@ -1036,7 +967,7 @@ fn request_parse_rejects_cross_family_and_bad_fields() {
     let path = write_json(
         &base,
         "sc.json",
-        &minimal_request_body("\"references\": [{\"soundtrack\": \"s.wav\"}], "),
+        &ref2va_request_body("\"references\": [{\"soundtrack\": \"s.wav\"}], "),
     );
     let error = GenerateRequest::read(&path).unwrap_err();
     assert!(error.to_string().contains("soundtrack"), "{error}");
@@ -1044,7 +975,7 @@ fn request_parse_rejects_cross_family_and_bad_fields() {
     let path = write_json(
         &base,
         "both.json",
-        &minimal_request_body("\"references\": [{\"picture\": \"p.png\", \"audio\": \"a.wav\"}], "),
+        &ref2va_request_body("\"references\": [{\"picture\": \"p.png\", \"audio\": \"a.wav\"}], "),
     );
     let error = GenerateRequest::read(&path).unwrap_err();
     assert!(error.to_string().contains("恰好一个"), "{error}");
@@ -1054,31 +985,24 @@ fn request_parse_rejects_cross_family_and_bad_fields() {
 fn turbo_validation_against_catalog() {
     let catalog = Catalog::load(Path::new(CATALOG)).unwrap();
     let base = dir("turbo");
-    // fl2va 请求 + ref2va 适配器 → 家族不匹配。
-    let body = minimal_request_body(
-        "\"turbo\": {\"path\": \"loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_resized_avg_rank_21_bf16.safetensors\", \"strength\": 1.0}, ",
-    );
-    let request = GenerateRequest::read(&write_json(&base, "fam.json", &body)).unwrap();
-    let error = request.validate_turbo(&catalog).unwrap_err();
-    assert!(error.to_string().contains("家族"), "{error}");
     // 步数不匹配（4 步适配器 × 8 步请求）。
-    let body = minimal_request_body(
-        "\"turbo\": {\"path\": \"loras/minimax_h3_fl2v_turbo_4step_v1.1_768p_comfyui_resized_avg_rank_64_bf16.safetensors\", \"strength\": 1.0}, ",
+    let body = ref2va_request_body(
+        "\"turbo\": {\"path\": \"loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_resized_avg_rank_21_bf16.safetensors\", \"strength\": 1.0}, ",
     )
     .replacen("\"steps\": 2", "\"steps\": 8", 1);
     let request = GenerateRequest::read(&write_json(&base, "steps.json", &body)).unwrap();
     let error = request.validate_turbo(&catalog).unwrap_err();
     assert!(error.to_string().contains("步"), "{error}");
     // 未登记路径禁止静默忽略。
-    let body = minimal_request_body(
+    let body = ref2va_request_body(
         "\"turbo\": {\"path\": \"loras/nope.safetensors\", \"strength\": 1.0}, ",
     );
     let request = GenerateRequest::read(&write_json(&base, "unreg.json", &body)).unwrap();
     let error = request.validate_turbo(&catalog).unwrap_err();
     assert!(error.to_string().contains("未登记"), "{error}");
-    // 匹配通过（fl2va / 4 步）。
-    let body = minimal_request_body(
-        "\"turbo\": {\"path\": \"loras/minimax_h3_fl2v_turbo_4step_v1.1_768p_comfyui_resized_avg_rank_64_bf16.safetensors\", \"strength\": 1.0}, ",
+    // 匹配通过（ref2va / 4 步）。
+    let body = ref2va_request_body(
+        "\"turbo\": {\"path\": \"loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_resized_avg_rank_21_bf16.safetensors\", \"strength\": 1.0}, ",
     )
     .replacen("\"steps\": 2", "\"steps\": 4", 1);
     let request = GenerateRequest::read(&write_json(&base, "ok.json", &body)).unwrap();
@@ -1186,18 +1110,16 @@ fn host_sampler_conditional_targets_only_and_finite() {
     let context = rng.fill(4 * spec.text_dim, 0.5);
     let video = rng.fill(2 * 3 * 2 * 2, 1.0);
     let audio = rng.fill(4 * 2 * 4, 1.0);
-    // 条件：关键帧（视频 [2,1,2,2]）+ 参考剪辑（视频 [2,2,2,2]）+ 独立参考音频 [4,2,2]。
-    let keyframe = rng.fill(2 * 1 * 2 * 2, 1.0);
+    // 条件：参考静图（视频 [2,1,2,2]）+ 参考剪辑（视频 [2,2,2,2]）+ 独立参考音频 [4,2,2]。
+    let picture = rng.fill(2 * 1 * 2 * 2, 1.0);
     let clip = rng.fill(2 * 2 * 2 * 2, 1.0);
     let ref_audio = rng.fill(4 * 2 * 2, 1.0);
     let conditions = [
         ConditionView {
-            kind: ConditionKind::Keyframe { frame_index: 0 },
-            video: Some((keyframe.as_slice(), [2, 1, 2, 2])),
+            video: Some((picture.as_slice(), [2, 1, 2, 2])),
             audio: None,
         },
         ConditionView {
-            kind: ConditionKind::Reference,
             video: Some((clip.as_slice(), [2, 2, 2, 2])),
             audio: Some((ref_audio.as_slice(), [4, 2, 2])),
         },
@@ -1235,15 +1157,13 @@ fn host_sampler_conditional_targets_only_and_finite() {
     assert_ne!(silent_video, sv);
     assert_ne!(silent_audio, sa);
     // 条件内容改变 → 速度改变（条件确实注入）。
-    let keyframe2 = rng.fill(2 * 1 * 2 * 2, 1.0);
+    let picture2 = rng.fill(2 * 1 * 2 * 2, 1.0);
     let conditions2 = [
         ConditionView {
-            kind: ConditionKind::Keyframe { frame_index: 0 },
-            video: Some((keyframe2.as_slice(), [2, 1, 2, 2])),
+            video: Some((picture2.as_slice(), [2, 1, 2, 2])),
             audio: None,
         },
         ConditionView {
-            kind: ConditionKind::Reference,
             video: Some((clip.as_slice(), [2, 2, 2, 2])),
             audio: Some((ref_audio.as_slice(), [4, 2, 2])),
         },
@@ -1341,7 +1261,7 @@ fn executor_stage_sequence_pins_three_modes() {
     let base = dir("executor-stages");
     let (dit, _map) = write_dit_model(&base, "dit.safetensors");
     let t2va = write_t2va_request(&base, 1);
-    let fl = write_fl_request(&base, 1);
+    let pic = write_pic_request(&base, 1);
     let ref2va = write_ref_request(&base, 1);
 
     // T2VA：无输入 VAE（无 Encode 阶段）。
@@ -1367,17 +1287,17 @@ fn executor_stage_sequence_pins_three_modes() {
     assert_eq!(t2va_executor.token_total(), 0, "运行前打包 token 数为 0");
     assert!(!t2va_executor.cancelled());
 
-    // FL：有 EncodeVideo（关键帧条件），无 EncodeAudio。
-    let fl_executor = new_executor(
+    // 单参考图：有 EncodeVideo（图片条件），无 EncodeAudio。
+    let pic_executor = new_executor(
         &base,
         &dit,
-        &fl,
+        &pic,
         Box::new(MissHooks::default()),
         1 << 30,
         None,
     );
     assert_eq!(
-        fl_executor.stages(),
+        pic_executor.stages(),
         &[
             Stage::Prompt,
             Stage::EncodeVideo,
@@ -1554,7 +1474,7 @@ fn e2e_t2va_stub_reproducible_and_token_reconciled() {
 
     // 几何与时长对账。
     assert_eq!(report_a.mode, Mode::T2va);
-    assert_eq!(report_a.family, Family::Fl2va);
+    assert_eq!(report_a.family, Family::Ref2va);
     assert_eq!(report_a.frames_actual, grid.frames);
     assert_eq!(
         report_a.audio_samples,
@@ -1589,75 +1509,6 @@ fn e2e_t2va_stub_reproducible_and_token_reconciled() {
         std::fs::read(&latent_a).unwrap(),
         std::fs::read(&latent_c).unwrap()
     );
-}
-
-#[test]
-fn e2e_first_last_stub_condition_shapes() {
-    if !ffmpeg_available() {
-        eprintln!("skip: ffmpeg/ffprobe 缺失");
-        return;
-    }
-    let base = dir("e2e-fl");
-    make_fl_media(&base);
-    let (dit, _map) = write_dit_model(&base, "dit.safetensors");
-    let request_path = write_fl_request(&base, 777);
-    let report = new_executor(
-        &base,
-        &dit,
-        &request_path,
-        Box::new(MissHooks::default()),
-        1 << 30,
-        None,
-    )
-    .run()
-    .unwrap();
-
-    assert_eq!(report.mode, Mode::FirstLast);
-    assert_eq!(report.family, Family::Fl2va);
-    assert!(
-        report.stages.contains(&Stage::EncodeVideo),
-        "FL 必须有 EncodeVideo 阶段"
-    );
-    assert!(
-        !report.stages.contains(&Stage::EncodeAudio),
-        "FL 无音频条件"
-    );
-    let grid = report.grid;
-    assert_eq!(report.frames_actual, grid.frames);
-    assert!(report.output.is_file());
-
-    // token 对账：text（含 2 个关键帧占位）+ 纯目标 + 2 关键帧行。
-    // 32×32 目标 → latent 2×2 → 每关键帧 1 latent 帧 × (2/2)×(2/2) = 1 行。
-    let pixels = vec![0.5f32; 32 * 32 * 3];
-    let pictures = [
-        PictureInput {
-            width: 32,
-            height: 32,
-            pixels: pixels.as_slice(),
-            frame_index: 0,
-        },
-        PictureInput {
-            width: 32,
-            height: 32,
-            pixels: pixels.as_slice(),
-            frame_index: grid.frames - 1,
-        },
-    ];
-    let job = PromptJob {
-        prompt: "测试提示词。",
-        pictures: &pictures,
-        videos: &[],
-        audios: 0,
-    };
-    let prepared = build_prompt_host().prepare(&job).unwrap();
-    let pure_target = grid.video_tokens + 2 * grid.audio_t;
-    let keyframe_rows = 2;
-    assert_eq!(
-        report.token_total,
-        prepared.token_count + pure_target + keyframe_rows,
-        "FL token 总数 = 文本（含占位）+ 纯目标 + 关键帧行"
-    );
-    assert!(no_temp_residue(&base));
 }
 
 #[test]
@@ -1703,10 +1554,9 @@ fn e2e_failure_cleanup_releases_and_clears() {
     }
     let base = dir("e2e-fail");
     let (dit, _map) = write_dit_model(&base, "dit.safetensors");
-    let request_path = write_fl_request(&base, 5);
+    let request_path = write_pic_request(&base, 5);
     // 素材为垃圾字节 → Probe 失败于 Prompt 阶段（前置检查）。
-    std::fs::write(base.join("start.png"), b"not a png").unwrap();
-    std::fs::write(base.join("end.png"), b"not a png").unwrap();
+    std::fs::write(base.join("scene.png"), b"not a png").unwrap();
     let mut executor = new_executor(
         &base,
         &dit,
@@ -1717,13 +1567,13 @@ fn e2e_failure_cleanup_releases_and_clears() {
     );
     let error = executor.run().unwrap_err();
     assert_eq!(error.stage, Stage::Prompt, "probe 失败须报 Prompt 阶段");
-    assert!(error.source.to_string().contains("start.png"), "{error}");
+    assert!(error.source.to_string().contains("scene.png"), "{error}");
     // 失败清理：资源归零、临时文件清空、已有文件（请求/素材）不删。
     assert_eq!(executor.live_allocations(), 0);
     assert_eq!(executor.live_bytes(), 0);
     assert!(no_temp_residue(&base));
     assert!(request_path.is_file());
-    assert!(base.join("start.png").is_file());
+    assert!(base.join("scene.png").is_file());
 }
 
 #[test]
@@ -1907,13 +1757,13 @@ fn cache_hooks_memory_hit_second_run_identical() {
         return;
     }
     let base = dir("cache-hit");
-    make_fl_media(&base);
+    make_pic_media(&base);
     let (dit, _map) = write_dit_model(&base, "dit.safetensors");
-    let request_path = write_fl_request(&base, 42);
+    let request_path = write_pic_request(&base, 42);
     let (hooks, counts) = MemHooks::shared();
     let hooks_second = hooks.sharing();
 
-    // 第一次 run：5 个槽位全 miss（Prompt/Context/Refiner + 2 关键帧 Latent）。
+    // 第一次 run：4 个槽位全 miss（Prompt/Context/Refiner + 1 参考图 Latent）。
     let report_a = {
         let request = GenerateRequest::read(&request_path).unwrap();
         let config = build_executor_config(&base, &dit, Box::new(hooks), 1 << 30, None);
@@ -1922,11 +1772,11 @@ fn cache_hooks_memory_hit_second_run_identical() {
     };
     assert_eq!(
         MemHooks::read(&counts),
-        (5, 0, 5, 0),
+        (4, 0, 4, 0),
         "首 run 全 miss 且全写回"
     );
 
-    // 第二次 run（新执行器、共享存储）：5 个槽位全 hit，报告逐位一致。
+    // 第二次 run（新执行器、共享存储）：4 个槽位全 hit，报告逐位一致。
     let report_b = {
         let request = GenerateRequest::read(&request_path).unwrap();
         let config = build_executor_config(&base, &dit, Box::new(hooks_second), 1 << 30, None);
@@ -1935,7 +1785,7 @@ fn cache_hooks_memory_hit_second_run_identical() {
     };
     assert_eq!(
         MemHooks::read(&counts),
-        (10, 5, 5, 0),
+        (8, 4, 4, 0),
         "次 run 全 hit、零新写回"
     );
     assert_reports_equal(&report_a, &report_b);

@@ -1,12 +1,12 @@
 //! 量化权重描述解析、解包与 FP16 分块转换（主机侧，无 GPU）。
 //!
 //! v100 目标机权重三种格式
-//! - 2 号 Ref2VA：BF16/FP16/FP32 混合，`load::decode_region` 直接装载；
-//! - 1/4 号 INT8 ConvRot：I8 权重 [N,K]（行主序）+ F32 scale [N,1]
+//! - 1 号 Ref2VA：BF16/FP16/FP32 混合，`load::decode_region` 直接装载；
+//! - 3 号 INT8 ConvRot：I8 权重 [N,K]（行主序）+ F32 scale [N,1]
 //!   + U8 `comfy_quant` 描述（`int8_tensorwise`、convrot=true、组宽 256）：
 //!   描述校验后经 [crate::weights::convrot] 做 Hadamard 旋转还原 →
 //!   scale → FP16（真实算法，见该模块）；
-//! - 11 号文本编码器 INT4 ConvRot：I8 容器（每字节打包两个 4-bit 值）
+//! - 7 号文本编码器 INT4 ConvRot：I8 容器（每字节打包两个 4-bit 值）
 //!   + F32 `weight_scale` + U8 描述（`convrot_w4a4`、组宽 256）：nibble
 //!   排列与符号编码在登记文件上未对照源实现，`Int4Layout`
 //!   显式参数化四种候选，登记文件装载须经核验布局（未核验拒绝）。
@@ -24,7 +24,7 @@
 //!   $w[\text{row},\text{col}]=q[\text{row},\text{col}]\cdot s$，f32 计算后
 //!   转 FP16；
 //! - INT4（convrot_w4a4）：算法与 INT8 同链（scale → Hadamard 还原 →
-//!   FP16），仅 nibble 排列与符号编码须显式布局；登记文件（11 号）
+//!   FP16），仅 nibble 排列与符号编码须显式布局；登记文件（7 号）
 //!   布局未核验，`decode_int4_convrot` 拒绝未核验布局
 //!   禁止猜测 bit 排列；
 //! - FP16 分块转换 `decode_chunk`：源区间按元素块（默认 $2^{20}$ 元素）
@@ -35,7 +35,7 @@
 //! 描述校验规则移植自 mmh3 crate（MIT）`crates/mmh3-core/src/safetensors.rs`
 //! 的 `check_int8_convrot`：format == "int8_tensorwise"、convrot == true、
 //! convrot_groupsize == 256；本模块在此基础上扩展接受 convrot=false
-//! （scale 型），并登记 convrot_w4a4（11 号）与 w6a8_int8（5 号，仅登记）。
+//! （scale 型），并登记 convrot_w4a4（7 号）与 w6a8_int8（4 号，仅登记）。
 
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
@@ -52,11 +52,11 @@ pub const DEFAULT_CHUNK_ELEMENTS: usize = 1 << 20;
 /// 登记的量化格式（catalog/v100.json）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuantFormat {
-    /// 1/4 号：I8 + F32 scale，组宽 256。
+    /// 3 号：I8 + F32 scale，组宽 256。
     Int8Tensorwise,
-    /// 11 号：INT4，每字节两个 4-bit 值，组宽 256。
+    /// 7 号：INT4，每字节两个 4-bit 值，组宽 256。
     ConvrotW4A4,
-    /// 5 号：W6A8 混合精度；仅登记
+    /// 4 号：W6A8 混合精度；仅登记
     /// 本项目暂不支持解包管线。
     W6A8Int8,
 }
@@ -132,7 +132,7 @@ pub fn parse_description(name: &str, bytes: &[u8]) -> Result<ComfyQuant> {
             ));
         }
     };
-    // 11 号实际描述只包含格式和组宽，W4A4 格式本身已声明旋转。
+    // 7 号实际描述只包含格式和组宽，W4A4 格式本身已声明旋转。
     let convrot = match (format, value.get("convrot")) {
         (QuantFormat::ConvrotW4A4, None) => true,
         (QuantFormat::ConvrotW4A4, Some(v)) if v.as_bool() != Some(true) => {
@@ -327,7 +327,7 @@ pub fn unpack_nibbles(container: &[u8]) -> Vec<u8> {
 /// 校验：描述 format 必须为 convrot_w4a4 且 convrot=true（组宽 256）；
 /// 容器字节数 = rows×cols/2；scale 全部有限。
 /// 布局：`layout` 显式给出（nibble 顺序 × 符号解释，见
-/// [crate::weights::convrot::Int4Layout]）。登记文件（11 号）的布局
+/// [crate::weights::convrot::Int4Layout]）。登记文件（7 号）的布局
 /// 未对照源实现：`layout.registered_verified()` 为假
 /// 时拒绝产出数值并带明确缺口说明——禁止猜测 bit 排列。
 /// 错误条件（Tensor，带张量名）：描述不符；容器字节数不符；scale 非
@@ -355,7 +355,7 @@ pub fn decode_int4_convrot(
         return Err(Error::tensor(
             name,
             format!(
-                "ConvRot INT4 布局未核验（nibble 排列 {:?} / 符号编码 {:?}，组宽 {}，容器 {} 字节 = {} 个 4-bit 值）：登记文件（11 号）须对照服务器 comfy 源实现与实测输出核验后重新登记；拒绝猜测 bit 排列产出数值",
+                "ConvRot INT4 布局未核验（nibble 排列 {:?} / 符号编码 {:?}，组宽 {}，容器 {} 字节 = {} 个 4-bit 值）：登记文件（7 号）须对照服务器 comfy 源实现与实测输出核验后重新登记；拒绝猜测 bit 排列产出数值",
                 layout.order,
                 layout.code,
                 description.group_size,

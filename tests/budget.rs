@@ -1,6 +1,6 @@
 //! 9.467 GiB 对账。
 //!
-//! 从 catalog/v100.json 的 2 号 Ref2VA schema（532 张量，按层归并形状×数量）
+//! 从 catalog/v100.json 的 1 号 Ref2VA schema（532 张量，按层归并形状×数量）
 //! 构造真实规格表，逐张量计算每卡 FP16 常驻（主干+refiner 大矩阵 TP4 分片、
 //! 其余复制、16 字节对齐），固定住精确字节数，并断言与 catalog/v100.json 的
 //! 9.467 GiB 估值差值在 0.5% 以内。 固定的主干 9,633,792,000 字节不改动
@@ -22,7 +22,7 @@ use v100h3rt::weights::shard::ShardPlan;
 
 const CATALOG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/catalog/v100.json");
 
-// 固定值（2 号 Ref2VA，每卡 FP16、16 字节对齐）
+// 固定值（1 号 Ref2VA，每卡 FP16、16 字节对齐）
 // main = 50 层 × 192,675,840 B（qkv 57,802,752 + out_proj 19,267,584 +
 //       fc1 77,070,336 + fc2 38,535,168，与固定值及 TP4 规则 公式一致）
 const MAIN: usize = 9_633_792_000;
@@ -61,7 +61,7 @@ fn catalog_table_matches_v100_json() {
     let text = std::fs::read_to_string(CATALOG).unwrap();
     let value = v100h3rt::json::parse(&text).unwrap();
     let files = value.get("files").and_then(Value::as_array).unwrap();
-    let entry = &files[1];
+    let entry = &files[0];
     assert_eq!(
         entry.get("path").and_then(Value::as_str),
         Some("diffusion_models/minimax_h3_ref2va_pruned_bf16.safetensors")

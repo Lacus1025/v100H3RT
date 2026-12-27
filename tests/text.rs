@@ -1982,7 +1982,7 @@ fn load_qwen_rank_layer_int4_missing_description_rejected() {
 }
 
 /// GPU 视觉装载器的合成文件（形状按 `load_vision_weights_f16` 登记：
-/// DeepStack norm_dim = 4×hidden，fc1 = [4h, 4h]，以 11 号权重头为准）。
+/// DeepStack norm_dim = 4×hidden，fc1 = [4h, 4h]，以 7 号权重头为准）。
 fn vision_gpu_tensor_set(config: &VisionConfig, seed: u64) -> (Vec<Tensor>, Vec<Vec<f32>>) {
     let hidden = config.hidden;
     let inner = config.heads * config.head_dim;

@@ -341,7 +341,6 @@ fn condition_fingerprint(state: &SampleState<'_>) -> u64 {
         feed(&[0]);
     }
     for condition in state.conditions {
-        feed(&condition.kind.kind_bytes());
         if let Some((video, shape)) = condition.video {
             feed(&[1]);
             for &dim in &shape {
@@ -362,24 +361,6 @@ fn condition_fingerprint(state: &SampleState<'_>) -> u64 {
         }
     }
     hash
-}
-
-trait ConditionKindBytes {
-    fn kind_bytes(&self) -> [u8; 9];
-}
-
-impl ConditionKindBytes for crate::pipeline::execute::ConditionKind {
-    fn kind_bytes(&self) -> [u8; 9] {
-        let mut out = [0u8; 9];
-        match self {
-            Self::Reference => out[0] = 1,
-            Self::Keyframe { frame_index } => {
-                out[0] = 2;
-                out[1..].copy_from_slice(&(*frame_index as u64).to_le_bytes());
-            }
-        }
-        out
-    }
 }
 
 /// 层缓存策略配置；默认关闭，参数全部外置未标定。

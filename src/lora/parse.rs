@@ -389,7 +389,6 @@ impl Catalog {
 
     fn family_from_name(name: &str) -> Option<Family> {
         Some(match name {
-            "fl2va" => Family::Fl2va,
             "ref2va" => Family::Ref2va,
             _ => return None,
         })
@@ -705,8 +704,7 @@ impl AdapterMeta {
 
     /// 核对适配器与底模家族、Turbo 预设（家族与步数）一致。
     ///
-    /// 错误条件：适配器家族与底模家族不一致（如 fl2va 适配器配 ref2va
-    /// 底模）；Turbo 与家族/步数不匹配。
+    /// 错误条件：适配器家族与底模家族不一致；Turbo 与家族/步数不匹配。
     pub fn validate(&self, base_family: Family, turbo: Turbo) -> Result<()> {
         if self.entry.family != base_family {
             return Err(Error::spec(format!(

@@ -5,7 +5,7 @@
 //!   context；refiner 于 build 执行一次，设备文本态读回返回）；每步走
 //!   `Engine::step_once`（latent 上传 → Step → 锁步 SUM → 速度收齐 +
 //!   全 rank 位同校验）；主机侧 Euler 留在执行器；
-//!   关键帧与多素材参考在 refiner 前打包，分窗按子网格建引擎，同形状复用；
+//!   多素材参考在 refiner 前打包，分窗按子网格建引擎，同形状复用；
 //! - [`build_gpu_executor`]：生产 generate 可调用入口——DiT 从权重头推导
 //!   规格 + TP4 分片计划（不兼容报原因）+ GPU VAE（h3 登记结构；统计从
 //!   权重文件 `latents_mean/std` 读）+ 可选异步封装；缺外部权重报
@@ -81,7 +81,6 @@ pub fn profile_dit_load(
         let dims = crate::lora::fuse::ShardSpec::new(spec.hidden, spec.inner, spec.ffn)?;
         let meta = crate::lora::parse::AdapterMeta::open(&adapter, &catalog, &turbo.path, &dims)?;
         let preset = match (meta.family(), meta.steps()) {
-            (crate::pipeline::Family::Fl2va, 8) => crate::lora::Turbo::Fl8V10,
             (crate::pipeline::Family::Ref2va, 8) => crate::lora::Turbo::Ref8V11,
             _ => return Err(Error::spec("GPU生成仅接入已登记的8步Turbo适配器")),
         };
@@ -404,7 +403,7 @@ pub struct AsyncMuxOptions {
 pub struct GpuGenerateOptions {
     /// 模型相对路径基准（`request.models` 之下）。
     pub catalog_root: PathBuf,
-    /// Turbo 登记表（catalog/v100.json）；FL8 请求据此校验家族、步数和文件。
+    /// Turbo 登记表（catalog/v100.json）；8 步请求据此校验家族、步数和文件。
     pub lora_catalog: PathBuf,
     /// FFmpeg 工具链（Mux 阶段 / 素材 probe）。
     pub tool: FfmpegTool,
@@ -433,7 +432,7 @@ pub struct GpuGenerateOptions {
 /// 生产 generate 可调用入口（sm70）：请求 → 执行器
 ///
 /// 顺序：
-/// 1. 请求解析已校验 FL2VA 与 Ref2VA 素材互斥；
+/// 1. 请求解析已校验请求（family 只接受 ref2va、素材上限、几何）；
 /// 2. DiT：`Index::open` → `ModelSpec::from_header` → `check_sample` →
 ///    `ShardPlan::build`（TP4 不兼容报原因）；
 /// 3. 目标形状由 `Grid` 导出（与执行器 Sample 阶段布局一致）；
@@ -486,13 +485,12 @@ pub fn build_gpu_executor(
     if let Some(turbo) = &effective_turbo {
         let catalog = crate::lora::parse::Catalog::load(&options.lora_catalog)?;
         request.validate_turbo(&catalog)?;
-        // GPU 生产路径接入的 8 步蒸馏预设：FL2VA → FL8 v1.0；Ref2VA → Ref8 v1.1。
+        // GPU 生产路径接入的 8 步蒸馏预设：Ref2VA → Ref8 v1.1。
         let adapter = Index::open(&options.catalog_root.join(&turbo.path))?;
         let dims = crate::lora::fuse::ShardSpec::new(spec.hidden, spec.inner, spec.ffn)?;
         let meta = crate::lora::parse::AdapterMeta::open(&adapter, &catalog, &turbo.path, &dims)?;
         // 预设由实际登记的适配器家族/步数选择；默认自动挂载也走同一校验。
         let preset = match (meta.family(), meta.steps()) {
-            (crate::pipeline::Family::Fl2va, 8) => crate::lora::Turbo::Fl8V10,
             (crate::pipeline::Family::Ref2va, 8) => crate::lora::Turbo::Ref8V11,
             // 4 步等未接 GPU 执行路径的登记适配器仍显式拒绝。
             _ => return Err(Error::spec("GPU生成仅接入已登记的8步Turbo适配器")),

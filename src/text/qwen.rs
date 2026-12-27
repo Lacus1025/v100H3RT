@@ -1,6 +1,6 @@
 //! 50 层 Qwen 语言模型主机参考。
 //!
-//! 结构按 catalog/v100.json 11 号 schema（逻辑 FP16/BF16 空间）：
+//! 结构按 catalog/v100.json 7 号 schema（逻辑 FP16/BF16 空间）：
 //! - 词嵌入 `model.embed_tokens.weight` `[151936, 5120]`：**不得整份复制
 //!   进设备**，接口上按行段取用（[EmbedStore::rows]）；
 //! - 50 层 prefill-only 因果 Transformer：RMSNorm(`input_layernorm`) →
@@ -43,7 +43,7 @@ use crate::text::vision;
 /// TP4 逻辑 rank 数（固定四卡）。
 pub const RANKS: usize = 4;
 
-/// Qwen 结构参数（catalog 11 号推导；旋转参数可配，待对照）。
+/// Qwen 结构参数（catalog 7 号推导；旋转参数可配，待对照）。
 #[derive(Clone, Copy, Debug)]
 pub struct QwenConfig {
     /// 词表行数（真实 151936；BPE + 附加标记到 151675，其余为未使用行）。
@@ -71,7 +71,7 @@ pub struct QwenConfig {
 }
 
 impl QwenConfig {
-    /// catalog 11 号推导的真实结构。
+    /// catalog 7 号推导的真实结构。
     pub fn catalog() -> Self {
         Self {
             vocab: 151_936,

@@ -1,4 +1,4 @@
-//! FL8 加载期融合。四个 worker 共享只读元数据，各自逐目标读取并只上传本卡切片。
+//! 8 步 Turbo 加载期融合。四个 worker 共享只读元数据，各自逐目标读取并只上传本卡切片。
 //! 只在新建请求、refiner 首次执行前修改独占的设备权重；失败由 worker 丢弃整代。
 use super::{
     execute::dual_gemm_slice,

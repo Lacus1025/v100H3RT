@@ -54,9 +54,6 @@ impl Scaling {
 /// 与底模及 schedule 匹配的已登记 Turbo；同一家族/步数只能绑定对应预设。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Turbo {
-    Fl4V10,
-    Fl4V11,
-    Fl8V10,
     Ref4V01,
     /// LightX2V Ref2VA Turbo 8-step v1.1 768p（ComfyUI BF16，alpha/rank）。
     Ref8V11,
@@ -65,8 +62,6 @@ pub enum Turbo {
 impl Turbo {
     pub fn validate(self, family: Family, steps: usize) -> Result<()> {
         let expected = match self {
-            Self::Fl4V10 | Self::Fl4V11 => (Family::Fl2va, 4),
-            Self::Fl8V10 => (Family::Fl2va, 8),
             Self::Ref4V01 => (Family::Ref2va, 4),
             Self::Ref8V11 => (Family::Ref2va, 8),
         };

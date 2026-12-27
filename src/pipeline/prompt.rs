@@ -17,7 +17,7 @@
 //! - 主机参考计算 f32（内积/softmax 归约 f64）；接口按可整体替换为设备后端设计；
 //! - 音频波形不进 Qwen：配对音轨与独立音频只贡献 `<Audio j>: ` 文本标签
 //!   （音轨标签在视频标签之前，见 `h3_prompt`）；
-//! - 素材顺序 = `pictures`（关键帧在前、参考图在后）→ `videos` → 独立音频
+//! - 素材顺序 = `pictures`（参考图）→ `videos` → 独立音频
 //!   （计数），与请求的稳定 ID 语义一致；
 //! - 标签串/模板默认值待对照服务器 comfy 源码，由 `LabelSpec` 参数化；
 //! - 视觉占位标签为 0、普通文本为 1、音频标签为 2（不能全设为文本）。
@@ -37,7 +37,7 @@ use crate::text::mrope;
 use crate::text::qwen::{EmbedStore, Qwen};
 use crate::text::vision::Vision;
 
-/// 提示词侧静图（关键帧或参考图；已解复用并缩放到各自画布）。
+/// 提示词侧静图（参考图；已解复用并缩放到各自画布）。
 ///
 /// 形状：`pixels` 为 f32 [0, 1] 行主序 W×H×3。单位：像素。
 #[derive(Clone, Copy, Debug)]
@@ -45,7 +45,7 @@ pub struct PictureInput<'a> {
     pub width: usize,
     pub height: usize,
     pub pixels: &'a [f32],
-    /// 绑定目标像素帧号（关键帧 = 0 / 最后一帧；参考图 = 0，仅 DiT 侧使用）。
+    /// 绑定目标像素帧号（参考图 = 0，仅 DiT 侧使用）。
     pub frame_index: usize,
 }
 
@@ -63,7 +63,7 @@ pub struct VideoInput<'a> {
 
 /// 一次提示词编码任务。
 ///
-/// 素材顺序：`pictures`（关键帧在前、参考图在后）→ `videos` → 独立音频
+/// 素材顺序：`pictures`（参考图）→ `videos` → 独立音频
 /// （计数），与请求素材数组的稳定 ID 顺序一致。
 ///
 /// 所有权：非拥有视图；生命周期由调用方持有的像素缓冲保证（同一函数内）。
