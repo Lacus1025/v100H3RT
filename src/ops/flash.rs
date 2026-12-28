@@ -267,6 +267,58 @@ pub fn temporal_attention(
     stream: OnecatStream,
     window: Option<(usize, usize, usize)>,
 ) -> Result<()> {
+    attention_impl(q, k, v, out, tokens, heads, stream, window, None)
+}
+
+/// Sol-Attn，scratch 为独立的 QKV 投影工作区，prefix 为条件 token 数。
+pub fn sol_attention(
+    q: &DeviceSlice,
+    k: &DeviceSlice,
+    v: &DeviceSlice,
+    out: &DeviceSlice,
+    tokens: usize,
+    heads: usize,
+    stream: OnecatStream,
+    prefix: usize,
+    tau: f32,
+    scratch: &DeviceSlice,
+) -> Result<()> {
+    if prefix > tokens || !tau.is_finite() || tau < 0.0 {
+        return Err(Error::spec("Sol-Attn 前缀或阈值非法"));
+    }
+    same_device(&[*q, *scratch])?;
+    let start = scratch.as_ptr() as usize;
+    let end = start.saturating_add(scratch.len());
+    for tensor in [q, k, v, out] {
+        let ptr = tensor.as_ptr() as usize;
+        if ptr < end && start < ptr.saturating_add(tensor.len()) {
+            return Err(Error::shape("Sol-Attn 工作区不能与输入或输出重叠"));
+        }
+    }
+    attention_impl(
+        q,
+        k,
+        v,
+        out,
+        tokens,
+        heads,
+        stream,
+        None,
+        Some((prefix, tau, scratch)),
+    )
+}
+
+fn attention_impl(
+    q: &DeviceSlice,
+    k: &DeviceSlice,
+    v: &DeviceSlice,
+    out: &DeviceSlice,
+    tokens: usize,
+    heads: usize,
+    stream: OnecatStream,
+    window: Option<(usize, usize, usize)>,
+    sol: Option<(usize, f32, &DeviceSlice)>,
+) -> Result<()> {
     let (prefix, frame, radius) = match window {
         Some((p, f, r))
             if p > 0
@@ -313,7 +365,7 @@ pub fn temporal_attention(
     #[cfg(feature = "sm70")]
     {
         let desc = abi::H3rtFlashAttentionDesc {
-            prefix: prefix as i32,
+            prefix: sol.map_or(prefix, |s| s.0) as i32,
             frame: frame as i32,
             radius: radius as i32,
             q: q.as_ptr(),
@@ -325,7 +377,11 @@ pub fn temporal_attention(
             softmax_scale: 1.0f32 / (HEAD_DIM as f32).sqrt(),
             stream: stream.as_raw(),
         };
-        let status = unsafe { abi::h3rt_flash_attention_fp16(&desc) };
+        let status = if let Some((_, tau, scratch)) = sol {
+            unsafe { abi::h3rt_sol_attention_fp16(&desc, tau, scratch.as_mut_ptr(), scratch.len()) }
+        } else {
+            unsafe { abi::h3rt_flash_attention_fp16(&desc) }
+        };
         if status != abi::H3RT_OK {
             return Err(abi::status_error(status, "flash_attention"));
         }
@@ -333,7 +389,9 @@ pub fn temporal_attention(
     }
     #[cfg(not(feature = "sm70"))]
     {
-        let _ = (q, k, v, out, tokens, heads, stream, prefix, frame, radius);
+        let _ = (
+            q, k, v, out, tokens, heads, stream, prefix, frame, radius, sol,
+        );
         Err(backend_missing("flash_attention"))
     }
 }
@@ -477,6 +535,12 @@ mod abi {
     }
 
     unsafe extern "C" {
+        pub fn h3rt_sol_attention_fp16(
+            desc: *const H3rtFlashAttentionDesc,
+            tau: f32,
+            scratch: *mut c_void,
+            bytes: usize,
+        ) -> i32;
         pub fn h3rt_flash_attention_fp16(desc: *const H3rtFlashAttentionDesc) -> i32;
         pub fn h3rt_split_kv_attention_fp16(desc: *const H3rtSplitKvAttentionDesc) -> i32;
     }

@@ -90,7 +90,8 @@ __device__ __forceinline__ void online_add(float score, float weight,
   const float v[kDimGroups] = {v0, v1, v2, v3};
 #pragma unroll
   for (int c = 0; c < kDimGroups; ++c) {
-    o[c] = fmaf(p * weight, v[c], o[c]);
+    // 池化输入已是块内 V 之和，块长只计入分母。
+    o[c] = fmaf(p, v[c], o[c]);
   }
 }
 

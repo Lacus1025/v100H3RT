@@ -724,6 +724,7 @@ pub struct Tp4Request {
     /// 选项（归约模式、latent 模式）。
     options: Tp4Options,
     temporal_radius: Option<usize>,
+    sol_tau: Option<f32>,
 
     /// 引擎锁步会合（engine 保证生命周期覆盖本请求）。
     rendezvous: *const CommRendezvous,
@@ -1864,17 +1865,36 @@ impl Tp4Request {
                 NORM_EPS,
                 compute,
             )?;
-            crate::ops::flash::temporal_attention(
-                &q,
-                &k,
-                &v,
-                &attn_out,
-                tokens,
-                spec.heads / RANKS,
-                compute,
-                self.temporal_radius
-                    .map(|r| (tokens - self.video_rows, self.video_rows / f, r)),
-            )?;
+            if let Some(tau) = self.sol_tau {
+                // 整段模式的 AttnOut 可能复用 Qkv 前 1/3。路由表在输出写回
+                // 期间仍会被其他 CTA 读取，只能复用 prepare_qkv 消费后的尾部。
+                let offset = attn_out.len();
+                let scratch = Self::offset(qkv, offset, qkv.len() - offset);
+                crate::ops::flash::sol_attention(
+                    &q,
+                    &k,
+                    &v,
+                    &attn_out,
+                    tokens,
+                    spec.heads / RANKS,
+                    compute,
+                    tokens - self.video_rows,
+                    tau,
+                    &scratch,
+                )?;
+            } else {
+                crate::ops::flash::temporal_attention(
+                    &q,
+                    &k,
+                    &v,
+                    &attn_out,
+                    tokens,
+                    spec.heads / RANKS,
+                    compute,
+                    self.temporal_radius
+                        .map(|r| (tokens - self.video_rows, self.video_rows / f, r)),
+                )?;
+            }
             if profile {
                 self.timer_sdpa.stop(compute)?;
                 acc.sdpa_us += self.timer_sdpa.elapsed_us()?;
@@ -3178,6 +3198,30 @@ impl Tp4Request {
                     .map_err(|_| Error::spec("H3RT_TEMPORAL_RADIUS 须为非负整数"))
             })
             .transpose()?;
+        let sol_tau = std::env::var_os("H3RT_SOL_TAU")
+            .map(|s| {
+                s.to_string_lossy()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|t| t.is_finite() && *t >= 0.0)
+                    .ok_or_else(|| Error::spec("H3RT_SOL_TAU 须为有限非负数"))
+            })
+            .transpose()?
+            .filter(|t| *t > 0.0);
+        if let Some(tau) = sol_tau {
+            if temporal_radius.is_some()
+                || options.graphs
+                || options.ring_kv
+                || !matches!(options.reduction, ReductionMode::WholeSegment)
+            {
+                return Err(Error::spec(
+                    "Sol-Attn 仅支持整段 TP4，不能叠加时间窗口/graphs/ring/分段归约",
+                ));
+            }
+            if rank == 0 {
+                eprintln!("DiT Sol-Attn：τ={tau}，64 token 块，条件前缀稠密，池化补偿");
+            }
+        }
         if let Some(r) = temporal_radius {
             if options.graphs
                 || options.ring_kv
@@ -3587,6 +3631,7 @@ impl Tp4Request {
             tags: prefix.tags.clone(),
             _weights: weights,
             temporal_radius,
+            sol_tau,
             rank,
             compute,
             copy,

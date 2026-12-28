@@ -602,6 +602,94 @@ mod gpu {
     }
 
     #[test]
+    fn sol_flash_matches_pooled_host() {
+        use v100h3rt::dit::layout::PackedLayout;
+        use v100h3rt::ops::sparse::{
+            HostReferenceExecutor, RouteContext, SparseExecutor, SparseMethod, TileMap, route,
+        };
+        let c = ctx();
+        // 13 个前缀 token，6 个完整块和一个短尾块，两个头独立路由。
+        let layout = PackedLayout::build(5, 6, 16, 16, 4).unwrap();
+        let (t, h, dim) = (layout.len(), 2, 128);
+        let n = t * h * dim;
+        let tiles = TileMap::linear(t, 64, 13).unwrap();
+        let mut seed = 123;
+        let mut tensor = |bias: f32| {
+            let data: Vec<f32> = (0..n)
+                .map(|_| lcg(&mut seed, 2.) as f32 - 1. + bias)
+                .collect();
+            let bytes = f32s_to_f16_bytes(&data);
+            (alloc_copy(&c, &bytes), f16_bytes_to_f32(&bytes))
+        };
+        let (q, qh) = tensor(0.1);
+        let (k, kh) = tensor(0.5);
+        let (v, vh) = tensor(0.);
+        let out = DeviceBuf::alloc(c.session(), 2 * n).unwrap();
+        let scratch = DeviceBuf::alloc(c.session(), 4 * n).unwrap();
+        // 整段 TP4 的 Qkv 起始地址与 AttnOut 相同，禁止误用整个 Qkv。
+        assert!(
+            v100h3rt::ops::flash::sol_attention(
+                &q.view(),
+                &k.view(),
+                &v.view(),
+                &out.view(),
+                t,
+                h,
+                c.compute_stream(),
+                13,
+                1.,
+                &out.view(),
+            )
+            .is_err()
+        );
+        let scale = 1. / (dim as f32).sqrt();
+        let context = RouteContext::new(&qh, &kh, &tiles, &layout, h, dim, scale);
+        for tau in [0., 1., 1e6] {
+            let selected = route(&SparseMethod::Sol { tau }, &context).unwrap();
+            if tau > 0. {
+                assert!(selected.ratio() < 1.);
+            }
+            let mut reference = vec![0.; n];
+            HostReferenceExecutor
+                .execute_host(
+                    &qh,
+                    &kh,
+                    &vh,
+                    &mut reference,
+                    &tiles,
+                    &selected,
+                    h,
+                    dim,
+                    scale,
+                )
+                .unwrap();
+            v100h3rt::ops::flash::sol_attention(
+                &q.view(),
+                &k.view(),
+                &v.view(),
+                &out.view(),
+                t,
+                h,
+                c.compute_stream(),
+                13,
+                tau,
+                &scratch.view(),
+            )
+            .unwrap();
+            let got = f16_bytes_to_f32(&read_back(&c, &out.view()));
+            let err = got
+                .iter()
+                .zip(&reference)
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f32>();
+            let norm = reference.iter().map(|a| a * a).sum::<f32>();
+            let rel = (err / norm).sqrt();
+            eprintln!("tau={tau}, selected={}, rel-L2={rel}", selected.ratio());
+            assert!(rel < 1e-3);
+        }
+    }
+
+    #[test]
     fn temporal_flash_prefix_and_partial_tiles() {
         let c = ctx();
         let (p, f, n) = (13usize, 29usize, 11usize);

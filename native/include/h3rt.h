@@ -292,6 +292,9 @@ h3rt_status_t h3rt_adaln_modulated_rms_fp16(
 h3rt_status_t h3rt_adaln_gated_add_fp16(const h3rt_adaln_gated_add_desc *desc);
 h3rt_status_t h3rt_qkv_split_qk_rope_fp16(
     const h3rt_qkv_split_qk_rope_desc *desc);
+// Sol-Attn，工作区与输入输出独立，字节数由入口校验。
+h3rt_status_t h3rt_sol_attention_fp16(const h3rt_flash_attention_desc *desc,
+                                      float tau, void *scratch, size_t bytes);
 h3rt_status_t h3rt_flash_attention_fp16(const h3rt_flash_attention_desc *desc);
 h3rt_status_t h3rt_split_kv_attention_fp16(
     const h3rt_split_kv_attention_desc *desc);

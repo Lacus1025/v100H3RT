@@ -398,16 +398,18 @@ __device__ __forceinline__ float dense_exp2(float x) {
   return y;
 }
 
-// 稠密 D128 专用快路径：一个 block 的 4 个 warp 处理同一 head 的相邻
+#include "sol.cuh"
+
+// D128 快路径：一个 block 的 4 个 warp 处理同一 head 的相邻
 // 4×16 条查询，并协作把同一段 K/V 读入 shared 一次，4 个 warp 复用。
 // 每 64 个 key 更新一次在线 softmax。QK、行统计量和 PV 累加器都留在
 // 寄存器中，仅将概率转成 FP16 经 shared 重排为 WMMA 的 matrix_a。
 // 每 block 共享内存为概率 10,240 B 和 K/V 双缓冲 18,432 B，共 28,672 B。
-template <int D>
+template <int D, bool Sparse = false>
 __global__ void __launch_bounds__(128) tc_attention_dense_smem(
     const half* __restrict__ q, const half* __restrict__ k,
     const half* __restrict__ v, half* __restrict__ out, int t, int heads,
-    float scale) {
+    float scale, Sol sol) {
   static_assert(D == 128, "dense shared-KV 快路径固定 D=128");
   using namespace nvcuda::wmma;
   constexpr int LD = 80;
@@ -487,7 +489,36 @@ __global__ void __launch_bounds__(128) tc_attention_dense_smem(
     store_tile(buf, tmp);
   };
 
-  for (int j = 0; j < t; j += 64) {
+  int count = (t + 63) / 64;
+  const int* list = nullptr;
+  if (Sparse) {
+    const int index = blockIdx.y * sol.blocks + blockIdx.x;
+    list = sol.list + size_t(index) * (sol.blocks + 1);
+    count = list[0];
+    // 精确块直接使用未中心化的 K，因此给池化的 log2 权重补回 q·M。
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const half* x = q + size_t(qr + row0 + 2 * r) * stride + head_off;
+      float shift = 0;
+#pragma unroll
+      for (int i = 0; i < D; i += 4) {
+        int d = i + (col0 >> 1 & 1) + (col0 >> 2);
+        shift += __half2float(x[d]) * sol.mean[head_off + d];
+      }
+      shift += __shfl_xor_sync(0xffffffff, shift, 2);
+      shift += __shfl_xor_sync(0xffffffff, shift, 8);
+      mx[r] = sol.peak[index] + shift * (scale * 1.4426950408889634f);
+      sum[r] = sol.mass[index];
+#pragma unroll
+      for (int d = 0; d < D / 16; ++d) {
+#pragma unroll
+        for (int a = 0; a < 4; ++a)
+          result[d].x[slot(r, a)] = sol.num[index * D + 16 * d + column(a)];
+      }
+    }
+  }
+  for (int tile = 0; tile < count; ++tile) {
+    const int j = (Sparse ? list[1 + tile] : tile) * 64;
     const int base = min(j, t - 64);
     Acc scores[4];
     // QK：双缓冲分别存前/后32行 K；后半写入buf1不需要等待其他warp读完buf0。
@@ -884,7 +915,7 @@ extern "C" h3rt_status_t h3rt_flash_attention_fp16(
           <<<dim3((desc->tokens + 63) / 64, desc->heads), 128, 0, stream>>>(
               (const half*)desc->q, (const half*)desc->k, (const half*)desc->v,
               (half*)desc->output, desc->tokens, desc->heads,
-              desc->softmax_scale);
+              desc->softmax_scale, Sol{});
     }
     return cudaGetLastError() == cudaSuccess ? H3RT_OK : H3RT_ERR_CUDA;
   }
@@ -920,5 +951,43 @@ extern "C" h3rt_status_t h3rt_split_kv_attention_fp16(
   split_kv_merge_kernel<<<mgrid, 128, 0, stream>>>(
       reinterpret_cast<const float*>(desc->workspace),
       reinterpret_cast<half*>(desc->output), desc->heads, desc->segments);
+  return cudaGetLastError() == cudaSuccess ? H3RT_OK : H3RT_ERR_CUDA;
+}
+
+extern "C" h3rt_status_t h3rt_sol_attention_fp16(
+    const h3rt_flash_attention_desc* d, float tau, void* scratch, size_t bytes) {
+  if (!d || !valid_flash_args(d->q, d->k, d->v, d->output, nullptr,
+                              d->tokens, d->heads, 1, d->stream) ||
+      d->frame || d->prefix < 0 || d->prefix > d->tokens ||
+      !isfinite(tau) || tau < 0) return H3RT_ERR_INVALID_ARG;
+  if (!tau || d->tokens < 64) return h3rt_flash_attention_fp16(d);
+  if (!scratch || !aligned16(scratch) || d->tokens > 8192 * 64 ||
+      d->heads > 65535 || (uintptr_t(d->q) & 31)) return H3RT_ERR_INVALID_ARG;
+  int n = (d->tokens + 63) / 64, h = d->heads;
+  size_t rows = size_t(n) * h, elements = rows * 128;
+  if (elements > INT_MAX || bytes < 4 * (rows * (515 + n) + h * 256))
+    return H3RT_ERR_INVALID_ARG;
+  Sol s{};
+  s.blocks = n;
+  s.q = static_cast<float*>(scratch);
+  s.k = s.q + elements;
+  s.v = s.k + elements;
+  s.num = s.v + elements;
+  s.mean = s.num + elements;
+  s.var = s.mean + h * 128;
+  s.mass = s.var + h * 128;
+  s.peak = s.mass + rows;
+  s.list = reinterpret_cast<int*>(s.peak + rows);
+  auto stream = static_cast<cudaStream_t>(d->stream);
+  dim3 grid(n, h);
+  auto q = static_cast<const half*>(d->q);
+  auto k = static_cast<const half*>(d->k);
+  auto v = static_cast<const half*>(d->v);
+  sol_pool<<<grid, 128, 0, stream>>>(s, q, k, v, d->tokens);
+  sol_stats<<<dim3(128, h), 32, 0, stream>>>(s);
+  sol_route<<<grid, 256, n * sizeof(float), stream>>>(
+      s, d->tokens, (d->prefix + 63) / 64, d->softmax_scale, tau);
+  tc_attention_dense_smem<128, true><<<grid, 128, 0, stream>>>(
+      q, k, v, static_cast<half*>(d->output), d->tokens, h, d->softmax_scale, s);
   return cudaGetLastError() == cudaSuccess ? H3RT_OK : H3RT_ERR_CUDA;
 }

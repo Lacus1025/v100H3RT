@@ -803,7 +803,7 @@ fn e_items(cfg: &CapabilityConfig) -> Vec<CapabilityItem> {
         (
             "E01",
             "Sol-Attn",
-            "mmh3 参考（MIT）移植；SM70 稀疏执行器未接入（execute_device 报 backend_missing，待在目标机验证）；主机参考在默认构建可用",
+            "mmh3 参考（MIT）移植。默认构建提供主机参考，SM70 整段 TP4 另可通过 H3RT_SOL_TAU 启用设备端路由和池化补偿",
         ),
         (
             "E02",

@@ -1289,7 +1289,8 @@ pub(crate) fn execute_host_ref(
                     let probability = (score - maximum).exp();
                     denominator += probability * weight;
                     for (sum, v_d) in numerator.iter_mut().zip(value) {
-                        *sum += probability * weight * v_d;
+                        // 池化项的 value 已按块求和，只有分母需要乘块长。
+                        *sum += probability * v_d;
                     }
                 }
                 let base = (token * heads + head) * dim;

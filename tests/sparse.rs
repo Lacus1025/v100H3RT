@@ -404,6 +404,22 @@ fn sol_tau_zero_matches_dense_reference() {
 }
 
 #[test]
+fn sol_pooled_preserves_constant_values_with_short_tail() {
+    let layout = layout_small();
+    let tiles = TileMap::linear(30, 4, 12).unwrap();
+    let qk = vec![0.; 30];
+    let v = vec![2.; 30];
+    let c = ctx(&qk, &qk, &tiles, &layout, 1, 1);
+    let sel = route(&SparseMethod::Sol { tau: 1. }, &c).unwrap();
+    assert!(sel.ratio() < 1.);
+    let mut out = vec![0.; 30];
+    HostReferenceExecutor
+        .execute_host(&qk, &qk, &v, &mut out, &tiles, &sel, 1, 1, c.scale)
+        .unwrap();
+    assert_eq!(out, v);
+}
+
+#[test]
 fn sol_pooled_compensation_differs_from_excluded() {
     let layout = layout_small();
     let tiles = TileMap::linear(30, 6, 12).unwrap();
