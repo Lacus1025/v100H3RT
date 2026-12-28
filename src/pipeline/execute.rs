@@ -805,6 +805,15 @@ pub struct SampleState<'a> {
 /// 默认实现为 [`HostReferenceSampler`]；`sm70` 构建由
 /// `engine::Engine` 提供四卡实现。
 pub trait Sampler {
+    /// 批量请求切换前更新目标形状（视频 `[C,T,H,W]`、音频 `[C,2,S]`）。
+    /// 模型权重与设备会话保留；动态形状后端按需覆盖。
+    fn configure_request_shapes(
+        &mut self,
+        _video_shape: [usize; 4],
+        _audio_shape: [usize; 3],
+    ) -> Result<()> {
+        Ok(())
+    }
     /// 在 refiner 建立前绑定首窗时间维（视频帧、每声道音频 latent 数）。动态形状后端无需操作。
     fn set_window_shape(&mut self, _video_t: usize, _audio_t: usize) {}
     /// 在 refiner 前登记条件。借用请求内 [C,T,H,W] / [C,2,S] 与逐词标签，后端自行持有打包副本。
@@ -825,6 +834,12 @@ pub trait Sampler {
 
     /// refiner 产物：给定 context 的 text 细化态 `[L, hidden]`
     fn refiner_artifact(&mut self, context: &[f32]) -> Result<Vec<f32>>;
+
+    /// 一条请求采样成功结束：让可复用后端把当前请求标记为完成、释放
+    /// 每请求设备资源（保留已装载权重与常驻会话），供下一请求切换。
+    fn finish_request(&mut self) -> Result<()> {
+        Ok(())
+    }
 
     /// 采样阶段退出时释放设备会话（包括错误返回）；输出 latent 已归执行器所有。
     fn release_session(&mut self) {}
@@ -1263,6 +1278,16 @@ pub trait VideoDecoding {
 pub trait AudioDecoding {
     /// 解码：latent [C, 2, F] f32（已归一化）→ [2, F·R] f32 [−1, 1]。
     fn decode(&mut self, latent: &[f32], shape: [usize; 3]) -> Result<AudioWaveform>;
+
+    /// 分段解码：默认退化为完整解码；GPU 后端可按段长限制工作区。
+    fn decode_segmented(
+        &mut self,
+        latent: &[f32],
+        shape: [usize; 3],
+        _segment_frames: usize,
+    ) -> Result<AudioWaveform> {
+        self.decode(latent, shape)
+    }
 }
 
 /// 视频 VAE 编码后端（主机参考或 sm70 GPU）。
@@ -1667,6 +1692,8 @@ pub struct Executor {
     latent_output: Option<PathBuf>,
     wav_output: Option<PathBuf>,
     run_index: usize,
+    /// 批量模式：采样成功后不释放 sampler 会话，下一条请求复用已装载权重。
+    reuse_sampler: bool,
 }
 
 /// 资源账目（本次请求；失败时全部释放 + 清理临时文件）。
@@ -1785,6 +1812,7 @@ impl Executor {
             latent_output: None,
             wav_output: None,
             run_index: 0,
+            reuse_sampler: false,
         })
     }
 
@@ -1825,6 +1853,11 @@ impl Executor {
     ///
     /// 错误条件：规划网格或 latent 空间与请求不符（Spec，带双方值）。
     pub fn with_windowing(mut self, plan: WindowPlan) -> Result<Self> {
+        self.install_window_plan(plan)?;
+        Ok(self)
+    }
+
+    fn install_window_plan(&mut self, plan: WindowPlan) -> Result<()> {
         if plan.grid() != &self.request.grid {
             return Err(Error::spec(format!(
                 "分窗规划网格与请求网格不一致（规划 {:?} / 请求 {:?}）",
@@ -1844,7 +1877,118 @@ impl Executor {
             .sampler
             .set_window_shape(first.video_t, first.audio_t);
         self.windowing = Some(plan);
-        Ok(self)
+        Ok(())
+    }
+
+    /// 启用批量采样器的跨请求复用：每条成功后保留 sampler 会话（DiT
+    /// 已装载权重），由 [`Executor::reset_for_request`] 切换到下一条。
+    /// VAE 编解码器不跨请求常驻：每条按需上传、阶段结束/解码后释放。
+    pub fn reuse_sampler_across_requests(&mut self) {
+        self.reuse_sampler = true;
+    }
+
+    /// 切换到下一条保存的提示词请求，同时保留已装载的模型权重（四卡
+    /// 权重常驻；GPU VAE 编解码器每条请求按需上传、用完释放）。仅在此前
+    /// [`Executor::run`] 成功、无残留分配时允许。
+    ///
+    /// 模型路径/turbo 必须与构造执行器时一致；调用方负责整批预检。
+    /// `window` 为可选的 `(max_latent_t, overlap)`，与单条 `--window` 同义。
+    pub fn reset_for_request(
+        &mut self,
+        request: GenerateRequest,
+        window: Option<(usize, usize)>,
+    ) -> Result<()> {
+        if self.resources.live_allocations() != 0 {
+            return Err(Error::other(
+                "Executor::reset_for_request 需要上一条请求完整结束且资源已释放",
+            ));
+        }
+        // 上一条异步封装正常已在 Mux::finish 取走；异常情况下 Drop 会取消。
+        drop(self.async_mux.take());
+
+        let spec = self.config.sampler.spec();
+        let video_shape = [
+            spec.video_channels,
+            request.grid.video_t,
+            request.height / 16,
+            request.width / 16,
+        ];
+        let audio_shape = [spec.audio_channels, 2, request.grid.audio_t];
+        self.config
+            .sampler
+            .configure_request_shapes(video_shape, audio_shape)?;
+
+        let window_plan = match window {
+            Some((max_t, overlap)) => Some(WindowPlan::build(
+                request.grid,
+                request.height / 16,
+                request.width / 16,
+                max_t,
+                overlap,
+            )?),
+            None => None,
+        };
+        let mut stages = schedule(request.has_visual(), request.has_audio());
+        if self.config.prompt_host.is_none() {
+            stages.retain(|stage| *stage != Stage::Prompt);
+        }
+        let stage_plan = StageOffloadPlan::build(&stages)?;
+        let muxer = Muxer::new(
+            self.config.tool.clone(),
+            self.config.mux_video_capacity,
+            self.config.mux_pcm_capacity,
+            request.width,
+            request.height,
+        )?;
+
+        self.request = request;
+        self.stages = stages;
+        self.stage_plan = stage_plan;
+        self.cancel = AtomicBool::new(false);
+        self.resources = Resources::default();
+        self.silent = None;
+        self.silent_raw = None;
+        self.visual_plans.clear();
+        self.audio_plans.clear();
+        self.decoded_pixels.clear();
+        self.decoded_waveforms.clear();
+        self.context = None;
+        self.tags = None;
+        self.token_count = 0;
+        self.condition_artifacts.clear();
+        self.target_video = None;
+        self.target_audio = None;
+        self.token_total = 0;
+        self.chunk_choices = ChunkChoices {
+            ffn_chunk: 0,
+            attn_query_chunk: 0,
+            tiles: 0,
+        };
+        self.sigma_video.clear();
+        self.non_finite_per_step.clear();
+        self.windowing = None;
+        self.boundaries.clear();
+        self.window_summaries.clear();
+        self.continuity = None;
+        self.muxer = muxer;
+        self.frames_actual = 0;
+        self.audio_samples = 0;
+        self.frames_padded = 0;
+        self.samples_padded = 0;
+        self.latent_output = None;
+        self.wav_output = None;
+        self.reuse_sampler = true;
+
+        if let Some(plan) = window_plan {
+            println!(
+                "分窗：{} 窗，每窗 ≤{} latent 帧，重叠 {} latent 帧",
+                plan.window_count(),
+                plan.max_t(),
+                plan.overlap()
+            );
+            self.install_window_plan(plan)?;
+        }
+        Ok(())
     }
 
     /// 设置语义变化标记。
@@ -2365,6 +2509,8 @@ impl Executor {
                     self.gpu_video_encoder =
                         Some(Box::new(VideoEncoderGpu::new_tp4(&w, c, &stats)?));
                 }
+                // VAE 编码器阶段结束即释放：不与常驻 DiT 权重叠加（批量
+                // 请求每条按需重新上传）。
                 let result = self.run_encode_video();
                 #[cfg(feature = "sm70")]
                 if self.staged_vae.is_some() {
@@ -2374,7 +2520,8 @@ impl Executor {
             }
             Stage::EncodeAudio => {
                 #[cfg(feature = "sm70")]
-                if let Some((device, _)) = self.staged_vae {
+                if self.staged_vae.is_some() {
+                    let (device, _) = self.staged_vae.expect("上方已检查 staged_vae");
                     use crate::vae::{
                         audio::{AudioEncoderConfig, AudioEncoderWeights},
                         gpu::audio_encode::AudioEncoderGpu,
@@ -2392,6 +2539,7 @@ impl Executor {
                     self.gpu_audio_encoder =
                         Some(Box::new(AudioEncoderGpu::new(device, &w, c, &stats)?));
                 }
+                // VAE 编码器阶段结束即释放（同视频编码器）。
                 let result = self.run_encode_audio();
                 #[cfg(feature = "sm70")]
                 if self.staged_vae.is_some() {
@@ -2400,8 +2548,15 @@ impl Executor {
                 result
             }
             Stage::Sample => {
-                let result = self.run_sample();
-                self.config.sampler.release_session();
+                let mut result = self.run_sample();
+                if result.is_ok() && self.reuse_sampler {
+                    if let Err(error) = self.config.sampler.finish_request() {
+                        result = Err(error);
+                    }
+                }
+                if result.is_err() || !self.reuse_sampler {
+                    self.config.sampler.release_session();
+                }
                 result
             }
             Stage::DecodeVideo => self.run_decode_video(),
@@ -3263,7 +3418,10 @@ impl Executor {
         } else {
             None
         };
-        // 同步、异步只区分帧的接收方，不改变解码设备。局部会话在返回时释放。
+        // 同步、异步只区分帧的接收方，不改变解码设备。局部会话在返回时
+        // 释放；批量请求间不缓存 VAE：DiT 权重常驻，VAE 权重与解码工作区
+        // 叠加其上有 OOM 风险，每条请求按需重新上传（采样结束已释放
+        // 本请求 DiT 工作区，见 Sampler::finish_request）。
         #[cfg(feature = "sm70")]
         let mut session = match self.staged_vae {
             Some((device, _)) => {
@@ -3280,6 +3438,9 @@ impl Executor {
             Some(gpu) => Some(gpu as &mut (dyn VideoDecoding + 'static)),
             None => decoder,
         };
+        let host_decoder = &self.config.video_decoder;
+        let async_mux = &mut self.async_mux;
+        let muxer = &mut self.muxer;
         let plane = self.request.width * self.request.height;
         let mut push = |chunk: VideoChunk| {
             if let Some(file) = &mut raw {
@@ -3287,9 +3448,9 @@ impl Executor {
                 file.write_all(&chunk.bytes)
                     .map_err(|e| Error::io(e.to_string()))
             } else {
-                match self.async_mux.as_mut() {
+                match async_mux.as_mut() {
                     Some(pipeline) => pipeline.push_video(chunk),
-                    None => self.muxer.push_video(chunk),
+                    None => muxer.push_video(chunk),
                 }
             }
         };
@@ -3297,12 +3458,8 @@ impl Executor {
         let mut pushed = 0usize;
         let mut last_frame: Option<Vec<u8>> = None;
         let mut non_finite = 0usize;
-        let result = Self::decode_video_target(
-            decoder,
-            &self.config.video_decoder,
-            &latent,
-            shape,
-            &mut |chunk| {
+        let result =
+            Self::decode_video_target(decoder, host_decoder, &latent, shape, &mut |chunk| {
                 if chunk.first_frame != actual {
                     return Err(Error::other(format!(
                         "视频解码片乱序：期望首帧 {actual}，实际 {}",
@@ -3332,8 +3489,7 @@ impl Executor {
                 }
                 actual += chunk.frames;
                 Ok(())
-            },
-        );
+            });
         if non_finite > 0 {
             return Err(Error::tensor(
                 "解码视频",
@@ -3420,6 +3576,7 @@ impl Executor {
     fn decode_audio_target(&mut self, latent: &[f32], shape: [usize; 3]) -> Result<AudioWaveform> {
         #[cfg(feature = "sm70")]
         if let Some((device, segment)) = self.staged_vae {
+            // 局部会话在返回时释放；批量请求间不缓存 VAE（同视频解码）。
             return self
                 .config
                 .audio_decoder

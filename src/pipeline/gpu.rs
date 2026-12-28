@@ -126,12 +126,17 @@ pub struct GpuSampler {
     shift_audio: f32,
     /// 引擎（首次 `refiner_artifact` 时建立）。
     engine: Option<Engine>,
+    /// 当前引擎请求建立时的形状（用于批量切换请求时判断是否需重建请求工作区）。
+    engine_video_shape: Option<[usize; 4]>,
+    engine_audio_shape: Option<[usize; 3]>,
     prefix: Option<std::sync::Arc<crate::dit::tp4::Prefix>>,
     mount: Option<std::sync::Arc<crate::lora::gpu::Mount>>,
     /// build 时 context 指纹（None = 未建引擎）。
     context_fingerprint: Option<u64>,
     /// refiner 缓存。
     cached_refiner: Option<(u64, Vec<f32>)>,
+    /// 当前引擎请求已成功完成，下一次 `refiner_artifact` 需切换到新请求。
+    request_finished: bool,
 }
 
 impl GpuSampler {
@@ -180,10 +185,13 @@ impl GpuSampler {
             shift_video,
             shift_audio,
             engine: None,
+            engine_video_shape: None,
+            engine_audio_shape: None,
             prefix: None,
             mount: None,
             context_fingerprint: None,
             cached_refiner: None,
+            request_finished: false,
         })
     }
 
@@ -191,34 +199,88 @@ impl GpuSampler {
     /// 的实际噪声 latent 经 `step_once` 的 `WriteLatent` 覆盖，build 只作
     /// 形状校验）+ context（refiner build 段执行）。
     fn build_engine(&mut self, context: &[f32]) -> Result<()> {
-        let index = Index::open(Path::new(&self.index_path))?;
         let zero_video = vec![0.0f32; self.video_shape.iter().product::<usize>()];
         let zero_audio = vec![0.0f32; self.audio_shape.iter().product::<usize>()];
         let start = std::time::Instant::now();
-        let engine = Engine::with_mount(
-            &index,
-            &self.plan,
-            context,
-            &zero_video,
-            self.video_shape,
-            &zero_audio,
-            self.audio_shape,
-            self.shift_video,
-            self.shift_audio,
-            &Default::default(),
-            self.mount.clone(),
-            self.prefix.clone(),
-        )?;
-        eprintln!(
-            "子项计时 DiT加载与refiner {:.3} s",
-            start.elapsed().as_secs_f64()
-        );
-        self.engine = Some(engine);
+        let reused = self.engine.is_some();
+        if let Some(engine) = self.engine.as_mut() {
+            // 保留四卡已上传权重，只重建通信组、Prefix 工作区与 refiner。
+            engine.reuse_for_request(
+                self.prefix.clone(),
+                context,
+                &zero_video,
+                self.video_shape,
+                &zero_audio,
+                self.audio_shape,
+                self.shift_video,
+                self.shift_audio,
+            )?;
+        } else {
+            let index = Index::open(Path::new(&self.index_path))?;
+            let engine = Engine::with_mount(
+                &index,
+                &self.plan,
+                context,
+                &zero_video,
+                self.video_shape,
+                &zero_audio,
+                self.audio_shape,
+                self.shift_video,
+                self.shift_audio,
+                &Default::default(),
+                self.mount.clone(),
+                self.prefix.clone(),
+            )?;
+            self.engine = Some(engine);
+        }
+        if reused {
+            eprintln!(
+                "子项计时 DiT复用已装载权重与refiner重建 {:.3} s",
+                start.elapsed().as_secs_f64()
+            );
+        } else {
+            eprintln!(
+                "子项计时 DiT加载与refiner {:.3} s",
+                start.elapsed().as_secs_f64()
+            );
+        }
+        self.engine_video_shape = Some(self.video_shape);
+        self.engine_audio_shape = Some(self.audio_shape);
+        self.request_finished = false;
         Ok(())
     }
 }
 
 impl Sampler for GpuSampler {
+    fn configure_request_shapes(
+        &mut self,
+        video_shape: [usize; 4],
+        audio_shape: [usize; 3],
+    ) -> Result<()> {
+        if video_shape[0] != self.spec.video_channels {
+            return Err(Error::shape(format!(
+                "video_shape 通道 {} ≠ spec video_channels {}",
+                video_shape[0], self.spec.video_channels
+            )));
+        }
+        if audio_shape[0] != self.spec.audio_channels {
+            return Err(Error::shape(format!(
+                "audio_shape 通道 {} ≠ spec audio_channels {}",
+                audio_shape[0], self.spec.audio_channels
+            )));
+        }
+        if video_shape.iter().any(|&dimension| dimension == 0)
+            || audio_shape.iter().any(|&dimension| dimension == 0)
+        {
+            return Err(Error::shape(format!(
+                "latent 形状不能含 0 维（视频 {video_shape:?}、音频 {audio_shape:?}）"
+            )));
+        }
+        self.video_shape = video_shape;
+        self.audio_shape = audio_shape;
+        Ok(())
+    }
+
     fn prepare_conditions(
         &mut self,
         views: &[crate::pipeline::execute::ConditionView<'_>],
@@ -232,6 +294,9 @@ impl Sampler for GpuSampler {
             return Err(Error::shape("条件数量与网格数不符"));
         }
         if views.is_empty() {
+            // T2VA 的干净前缀；批量切到无条件请求时不能沿用上一请求的
+            // 参考素材 Prefix。
+            self.prefix = None;
             return Ok(());
         }
         let mut rows = Vec::new();
@@ -339,18 +404,24 @@ impl Sampler for GpuSampler {
             )));
         }
         let fingerprint = f32_fingerprint(context);
-        if let Some((cached_fp, cached)) = &self.cached_refiner {
+        let shapes_changed = self.engine_video_shape != Some(self.video_shape)
+            || self.engine_audio_shape != Some(self.audio_shape);
+        let context_changed = self.context_fingerprint != Some(fingerprint);
+        let need_new_request =
+            self.engine.is_none() || self.request_finished || context_changed || shapes_changed;
+        if need_new_request {
+            if self.engine.is_some() && !self.request_finished && context_changed {
+                return Err(Error::spec(
+                    "refiner context 已变化（引擎按旧 context 建立；需新请求重建）",
+                ));
+            }
+            self.build_engine(context)?;
+            self.context_fingerprint = Some(fingerprint);
+            self.cached_refiner = None;
+        } else if let Some((cached_fp, cached)) = &self.cached_refiner {
             if *cached_fp == fingerprint {
                 return Ok(cached.clone());
             }
-        }
-        if self.engine.is_none() {
-            self.build_engine(context)?;
-            self.context_fingerprint = Some(fingerprint);
-        } else if self.context_fingerprint != Some(fingerprint) {
-            return Err(Error::spec(
-                "refiner context 已变化（引擎按旧 context 建立；需新请求重建）",
-            ));
         }
         let engine = self
             .engine
@@ -369,11 +440,25 @@ impl Sampler for GpuSampler {
         Ok(values)
     }
 
+    fn finish_request(&mut self) -> Result<()> {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.complete_request()?;
+            // 保留四卡已融合权重，释放本请求热缓冲/arena 与 driver 侧
+            // live；随后的 VAE 解码（与 DiT 同卡叠加）不与之抢显存。
+            engine.release_request_workspace()?;
+            self.request_finished = true;
+        }
+        Ok(())
+    }
+
     fn release_session(&mut self) {
         self.engine = None;
+        self.engine_video_shape = None;
+        self.engine_audio_shape = None;
         self.prefix = None;
         self.context_fingerprint = None;
         self.cached_refiner = None;
+        self.request_finished = false;
     }
 
     fn spec(&self) -> ModelSpec {

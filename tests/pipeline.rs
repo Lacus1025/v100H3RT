@@ -1406,6 +1406,26 @@ fn prompt_stage_context_shape_and_finite() {
     assert!(text.ids.len() > 0);
 }
 
+#[test]
+fn prompt_host_gpu_cache_release_is_idempotent_on_host_reference() {
+    // 主机参考后端没有 GPU 会话；这里锁定释放接口可重复调用且不改变前向
+    // 结果。sm70 下同一接口会清空 Qwen/视觉塔 GPU 会话（由 Drop 归还显存），
+    // run_prompt 的 forward 返回路径通过守卫自动触发。
+    let host = build_prompt_host();
+    let job = PromptJob {
+        prompt: "测试提示词。",
+        pictures: &[],
+        videos: &[],
+        audios: 0,
+    };
+    let before = host.encode(&job).unwrap();
+    host.release_gpu_cache();
+    host.release_gpu_cache();
+    let after = host.encode(&job).unwrap();
+    assert_eq!(before.context, after.context);
+    assert_eq!(before.tags, after.tags);
+}
+
 // ---------------- 端到端 ----------------
 
 /// 两次运行报告逐字段对账（可复现性）。
@@ -2133,6 +2153,185 @@ fn assert_reports_equal_except_stages(
     assert_eq!(a.non_finite_per_step, b.non_finite_per_step);
     assert_eq!(a.frames_padded, b.frames_padded);
     assert_eq!(a.samples_padded, b.samples_padded);
+}
+
+#[test]
+fn executor_reset_reuses_loaded_sampler_and_vaes_for_saved_prompts() {
+    if !ffmpeg_available() {
+        eprintln!("skip: ffmpeg/ffprobe 缺失");
+        return;
+    }
+    let base = dir("reuse-saved-prompts");
+    let (dit, _map) = write_dit_model(&base, "dit.safetensors");
+    let first_request_path = write_t2va_request_named(&base, "first.json", 1234);
+    let first_prompt =
+        encode_prompt_file(&first_request_path, &base.join("first-prompt.safetensors"));
+
+    let first_request = GenerateRequest::read(&first_request_path).unwrap();
+    let first_store = load_for_request(
+        &first_prompt,
+        &first_request,
+        16,
+        &FfmpegTool::default_paths(),
+        None,
+    )
+    .unwrap();
+    let mut executor = new_saved_executor(
+        &base,
+        &dit,
+        &first_request_path,
+        Box::new(MissHooks::default()),
+        1 << 30,
+        None,
+        false,
+    );
+    // 批量入口在首条执行前打开复用开关；reset 后同一 sampler/VAE/解码器
+    // 实例继续服务下一条，不再构造 ExecutorConfig。
+    executor.reuse_sampler_across_requests();
+    executor
+        .inject_saved_prompt(first_store.context, first_store.tags)
+        .unwrap();
+    let report1 = executor.run().unwrap();
+    assert!(report1.output.is_file());
+
+    let second_request_path = write_t2va_request_named(&base, "second.json", 4321);
+    let body = std::fs::read_to_string(&second_request_path)
+        .unwrap()
+        .replace("测试提示词。", "第二个提示词。")
+        .replace("out.mp4", "out2.mp4");
+    std::fs::write(&second_request_path, body).unwrap();
+    let second_prompt = encode_prompt_file(
+        &second_request_path,
+        &base.join("second-prompt.safetensors"),
+    );
+    let second_request = GenerateRequest::read(&second_request_path).unwrap();
+    let second_store = load_for_request(
+        &second_prompt,
+        &second_request,
+        16,
+        &FfmpegTool::default_paths(),
+        None,
+    )
+    .unwrap();
+
+    executor
+        .reset_for_request(second_request.clone(), None)
+        .unwrap();
+    executor
+        .inject_saved_prompt(second_store.context, second_store.tags)
+        .unwrap();
+    let report2 = executor.run().unwrap();
+    assert!(report2.output.is_file());
+    assert_ne!(report1.output, report2.output);
+    assert!(no_temp_residue(&base));
+}
+
+/// 批量生命周期计数：委托内部主机采样器，用共享计数器记录
+/// `finish_request` / `release_session` 调用次数。
+struct LifecycleSampler {
+    inner: HostReferenceSampler,
+    finished: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    released: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Sampler for LifecycleSampler {
+    fn step(
+        &mut self,
+        sigma: f32,
+        state: &SampleState<'_>,
+    ) -> v100h3rt::error::Result<(Vec<f32>, Vec<f32>)> {
+        self.inner.step(sigma, state)
+    }
+
+    fn refiner_artifact(&mut self, context: &[f32]) -> v100h3rt::error::Result<Vec<f32>> {
+        self.inner.refiner_artifact(context)
+    }
+
+    fn finish_request(&mut self) -> v100h3rt::error::Result<()> {
+        use std::sync::atomic::Ordering;
+        self.finished.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn release_session(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.released.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn spec(&self) -> ModelSpec {
+        self.inner.spec()
+    }
+
+    fn shifts(&self) -> (f32, f32) {
+        self.inner.shifts()
+    }
+}
+
+/// 批量复用开关下的阶段收尾语义：启用复用时每条成功采样只标记请求完成
+/// （`finish_request`，可复用后端据此保留权重、释放每请求工作区），不释放
+/// 会话；未启用时维持原语义（直接释放会话、不标记完成）。
+#[test]
+fn batch_reuse_finishes_requests_without_releasing_session() {
+    use std::sync::atomic::Ordering;
+    let base = dir("batch-lifecycle");
+    let (dit, _map) = write_dit_model(&base, "dit.safetensors");
+    let first_request_path = write_t2va_request_named(&base, "first.json", 1);
+    let first_request = GenerateRequest::read(&first_request_path).unwrap();
+    let mut config = build_executor_config(
+        &base,
+        &dit,
+        Some(build_prompt_host()),
+        Box::new(MissHooks::default()),
+        1 << 30,
+        None,
+        false,
+    );
+    let (_spec, inner) = build_sampler(&dit);
+    let finished = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let released = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    config.sampler = Box::new(LifecycleSampler {
+        inner,
+        finished: std::sync::Arc::clone(&finished),
+        released: std::sync::Arc::clone(&released),
+    });
+    let mut executor = Executor::new(first_request, config).unwrap();
+
+    // 未启用复用：采样后直接释放会话，不标记完成。
+    executor.run().unwrap();
+    assert_eq!(finished.load(Ordering::SeqCst), 0);
+    assert_eq!(released.load(Ordering::SeqCst), 1);
+
+    // 批量：首条前打开复用开关（与 generate-batch 同序），每条只 finish、
+    // 不再 release；reset 切换第二条继续成功。
+    executor.reuse_sampler_across_requests();
+    let second_request_path = write_t2va_request_named(&base, "second.json", 2);
+    let body = std::fs::read_to_string(&second_request_path)
+        .unwrap()
+        .replace("测试提示词。", "第二个提示词。")
+        .replace("out.mp4", "out2.mp4");
+    std::fs::write(&second_request_path, &body).unwrap();
+    executor
+        .reset_for_request(GenerateRequest::read(&second_request_path).unwrap(), None)
+        .unwrap();
+    executor.run().unwrap();
+    // 首条（未复用）未 finish；批量第二条 finish 一次。
+    assert_eq!(finished.load(Ordering::SeqCst), 1);
+    assert_eq!(released.load(Ordering::SeqCst), 1);
+
+    // 批量第三条：再次 reset + run，每条各 finish 一次、release 不增长。
+    let third_request_path = write_t2va_request_named(&base, "third.json", 3);
+    let body = std::fs::read_to_string(&third_request_path)
+        .unwrap()
+        .replace("测试提示词。", "第三个提示词。")
+        .replace("out.mp4", "out3.mp4");
+    std::fs::write(&third_request_path, &body).unwrap();
+    executor
+        .reset_for_request(GenerateRequest::read(&third_request_path).unwrap(), None)
+        .unwrap();
+    executor.run().unwrap();
+    assert_eq!(finished.load(Ordering::SeqCst), 2);
+    assert_eq!(released.load(Ordering::SeqCst), 1);
+    assert!(no_temp_residue(&base));
 }
 
 #[test]

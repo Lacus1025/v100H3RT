@@ -27,6 +27,9 @@
 //! - 输出 context `[L, hidden]`（hidden = Qwen 隐藏宽，即 DiT text_dim）；
 //! - `positions` 为逐 token 整数 (时间, 高, 宽)，供 MRoPE。
 
+#[cfg(feature = "sm70")]
+use std::cell::{Cell, RefCell};
+
 use crate::error::{Error, Result};
 use crate::text::Tag;
 use crate::text::bpe::{LabelSpec, Material, Tokenizer, h3_prompt};
@@ -147,15 +150,54 @@ enum PromptBackend {
 
 /// 主机负责分词与输入组装；生产文本后端只在 Prompt 阶段持有 GPU 权重。
 ///
-/// 所有权：构造时移入；`prepare`/`forward` 为纯计算（无内部可变状态）。
+/// 所有权：`PromptHost` 独占 tokenizer、后端与词嵌入；sm70 下 Qwen 四卡会话
+/// 与视觉塔权重在首次使用时惰性装载；批量编码显式开启保留后跨提示词共用，
+/// 单条 `generate` 默认在 `forward` 返回时释放，避免 Prompt→Sample 显存叠加。
 /// 错误条件：展示尺寸不是 32 倍数；视觉特征与占位数不符；id 越界；
 /// 配置/权重不自洽（构造时已校验，见各组件）。
-#[derive(Clone, Debug)]
 pub struct PromptHost {
     labels: LabelSpec,
     tokenizer: Tokenizer,
     backend: PromptBackend,
     embeds: EmbedStore,
+    /// sm70 批量编码复用的四卡 Qwen 会话；首次 forward 按需装载，之后只
+    /// 重算当前提示词的 prefill，不再打开/上传模型权重。
+    #[cfg(feature = "sm70")]
+    gpu_qwen: RefCell<crate::text::gpu::QwenTp4Runtime>,
+    /// sm70 视觉塔权重同样跨提示词复用。
+    #[cfg(feature = "sm70")]
+    gpu_vision: RefCell<Option<crate::text::gpu::VisionWeightsF16>>,
+    /// 仅批量编码显式保持 GPU 会话；单条 generate 在 forward 返回时释放。
+    #[cfg(feature = "sm70")]
+    retain_gpu_cache: Cell<bool>,
+}
+
+impl std::fmt::Debug for PromptHost {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PromptHost")
+            .field("hidden", &self.hidden())
+            .field("backend", &self.backend)
+            .finish()
+    }
+}
+
+impl Clone for PromptHost {
+    fn clone(&self) -> Self {
+        Self {
+            labels: self.labels.clone(),
+            tokenizer: self.tokenizer.clone(),
+            backend: self.backend.clone(),
+            embeds: self.embeds.clone(),
+            // 克隆出的主机拥有独立缓存；GPU 会话/视觉权重按需重新装载。
+            #[cfg(feature = "sm70")]
+            gpu_qwen: RefCell::new(crate::text::gpu::QwenTp4Runtime::default()),
+            #[cfg(feature = "sm70")]
+            gpu_vision: RefCell::new(None),
+            #[cfg(feature = "sm70")]
+            retain_gpu_cache: Cell::new(false),
+        }
+    }
 }
 
 impl PromptHost {
@@ -171,6 +213,12 @@ impl PromptHost {
             tokenizer,
             backend: PromptBackend::Reference { vision, qwen },
             embeds,
+            #[cfg(feature = "sm70")]
+            gpu_qwen: RefCell::new(crate::text::gpu::QwenTp4Runtime::default()),
+            #[cfg(feature = "sm70")]
+            gpu_vision: RefCell::new(None),
+            #[cfg(feature = "sm70")]
+            retain_gpu_cache: Cell::new(false),
         }
     }
 
@@ -201,6 +249,9 @@ impl PromptHost {
             tokenizer: Tokenizer::h3()?,
             backend: PromptBackend::TextGpu { config, source },
             embeds,
+            gpu_qwen: RefCell::new(crate::text::gpu::QwenTp4Runtime::default()),
+            gpu_vision: RefCell::new(None),
+            retain_gpu_cache: Cell::new(false),
         })
     }
 
@@ -210,6 +261,24 @@ impl PromptHost {
             PromptBackend::Reference { qwen, .. } => qwen.config().hidden,
             #[cfg(feature = "sm70")]
             PromptBackend::TextGpu { config, .. } => config.hidden,
+        }
+    }
+
+    /// 仅在批量编码时显式开启跨提示词 GPU 缓存复用。单条 `generate`
+    /// 不调用此方法：`forward` 返回时自动释放 Qwen/视觉塔会话，确保进入
+    /// DiT Sample 前文本编码器占用的显存已经归还。
+    pub fn retain_gpu_cache_across_prompts(&self) {
+        #[cfg(feature = "sm70")]
+        self.retain_gpu_cache.set(true);
+    }
+
+    /// 立即释放 Qwen/视觉塔 GPU 缓存；主机参考后端为 no-op。sm70 下
+    /// 会话 Drop 会同步流并释放设备权重/显存。
+    pub fn release_gpu_cache(&self) {
+        #[cfg(feature = "sm70")]
+        {
+            *self.gpu_qwen.borrow_mut() = crate::text::gpu::QwenTp4Runtime::default();
+            *self.gpu_vision.borrow_mut() = None;
         }
     }
 
@@ -273,6 +342,10 @@ impl PromptHost {
     /// 错误条件：标签数与 token 数不符；视觉特征数 ≠ 占位数
     /// （`assemble_inputs`）；角度表不符（`Qwen::forward`）。
     pub fn forward(&self, prepared: &PreparedPrompt) -> Result<PromptOutput> {
+        // 单条路径（未显式开启批量复用）在任何返回路径都释放 GPU 缓存；
+        // 尤其保证 Prompt→Sample 之间 Qwen 显存先于 DiT 权重释放。
+        #[cfg(feature = "sm70")]
+        let _gpu_release = (!self.retain_gpu_cache.get()).then(|| GpuCacheReleaseGuard(self));
         let positions: Vec<[f32; 3]> = prepared
             .positions
             .iter()
@@ -314,7 +387,9 @@ impl PromptHost {
                     }
                     deep.push(rows);
                 }
-                crate::text::gpu::encode_tp4(config, source, &embeds, &positions, &deep)?
+                self.gpu_qwen
+                    .borrow_mut()
+                    .encode(config, source, &embeds, &positions, &deep)?
             }
         };
         Ok(PromptOutput {
@@ -337,7 +412,7 @@ impl PromptHost {
         let mut base = Vec::new();
         let mut deep: Vec<Vec<f32>> = Vec::new();
         #[cfg(feature = "sm70")]
-        let mut weights = None;
+        let mut vision_cache = self.gpu_vision.borrow_mut();
         for view in views {
             let encoded = match &self.backend {
                 PromptBackend::Reference { vision, .. } => {
@@ -353,14 +428,14 @@ impl PromptHost {
                         Int4ConvRot(_) => Bf16(path.clone()),
                         other => other.clone(),
                     };
-                    let w = match &weights {
-                        Some(w) => w,
-                        None => weights.insert(crate::text::gpu::load_vision_weights_f16(
+                    if vision_cache.is_none() {
+                        *vision_cache = Some(crate::text::gpu::load_vision_weights_f16(
                             path,
                             source,
                             &crate::text::vision::VisionConfig::catalog(),
-                        )?),
-                    };
+                        )?);
+                    }
+                    let w = vision_cache.as_ref().expect("上方已按需装载视觉塔权重");
                     crate::text::vision_gpu::encode(w, &view.patches, &view.meta, &view.grid)?
                 }
             };
@@ -371,6 +446,18 @@ impl PromptHost {
             }
         }
         Ok((base, deep))
+    }
+}
+
+/// 单条提示词前向返回时自动释放 GPU 文本/视觉权重；批量编码显式保留时
+/// 不创建该守卫。
+#[cfg(feature = "sm70")]
+struct GpuCacheReleaseGuard<'a>(&'a PromptHost);
+
+#[cfg(feature = "sm70")]
+impl Drop for GpuCacheReleaseGuard<'_> {
+    fn drop(&mut self) {
+        self.0.release_gpu_cache();
     }
 }
 

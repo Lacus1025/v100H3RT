@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# 720p 5 秒基准。由调用方指定物理卡、模型路径及全新输出目录；不使用提示词结果缓存。
+# 720p 5 秒 Ref2VA 单图基准。由调用方指定物理卡、模型路径、参考图及全新输出目录；
+# 不使用提示词结果缓存。
 # 从项目根目录执行；需预先用 sm70 构建 release，PATH 中有 FFmpeg/FFprobe。
 set -euo pipefail
 : "${CUDA_VISIBLE_DEVICES:?请指定四张 NVLink 卡}" "${MODEL_DIR:?请指定模型目录}"
+: "${REFERENCE_IMAGE:?请指定参考图路径}"
 : "${1:?用法：examples/bench_720p5.sh 新输出目录}"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 unset H3RT_TEXT_CACHE_DIR
@@ -14,9 +16,9 @@ mkdir -- "$out"
     "${H3RT_PACK_DIR-关闭}" "${H3RT_PACK_MODELS-qwen,dit,vae}"
   target/release/v100h3rt generate --video-only --model-dir "$MODEL_DIR" \
     --backend-config examples/h3-text.json --budget 16000000000 \
+    --reference-image "$REFERENCE_IMAGE" \
     --prompt '一只橘猫坐在窗台上，缓慢转头看向窗外。阳光透过绿叶洒在猫的毛发上，固定镜头，写实摄影。' \
     --width 1280 --height 736 --frames 120 --steps 8 --seed 42 \
-    --lora minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors --lora-strength 0.75 \
     --output "$out/raw.mp4" --save-latent "$out/latent.safetensors"
 } 2>&1 | tee "$out/generate.log"
 ffmpeg -nostdin -v error -n -i "$out/raw.mp4" -vf crop=1280:720:0:8 -an -frames:v 120 \

@@ -1615,6 +1615,8 @@ enum WorkerCmd {
     ReadLatent,
     /// 读回 refiner 文本态。
     ReadRefiner,
+    /// 释放本 rank 的请求工作区（仅保留已融合权重，供下一 Build 复用）。
+    FreeRequest,
     /// 结束 worker 循环（driver 拆除时）。
     Shutdown,
 }
@@ -1635,6 +1637,8 @@ enum WorkerMsg {
     Latent(usize, Result<(Vec<f32>, Vec<f32>)>),
     /// refiner 文本态读回（rank 0；f32 行主序 `[L, hidden]`）。
     Refiner(usize, Result<Vec<f32>>),
+    /// 请求工作区释放完成。
+    FreeDone(usize, Result<()>),
     /// 本 rank 失败（错误带 rank 上下文）。
     Failed(usize, Error),
 }
@@ -1650,6 +1654,7 @@ impl WorkerMsg {
             | WorkerMsg::WriteDone(rank, _)
             | WorkerMsg::Latent(rank, _)
             | WorkerMsg::Refiner(rank, _)
+            | WorkerMsg::FreeDone(rank, _)
             | WorkerMsg::Failed(rank, _) => *rank,
         }
     }
@@ -1901,12 +1906,13 @@ fn validate_inputs(
 /// worker 线程主体（rank 固定，device_id = rank）。
 ///
 /// 顺序：RankContext::new（本线程）→ 回送会话句柄 → 命令循环（Build /
-/// Step / EulerDevice / WriteLatent / ReadLatent / Shutdown）→ 退出时逆
-/// 序释放（tp4 → RankContext）。
+/// Step / EulerDevice / WriteLatent / ReadLatent / FreeRequest /
+/// Shutdown）→ 退出时逆序释放（暂存权重 → tp4 → RankContext）。
 ///
 /// 常驻语义：线程跨请求存活（Shutdown 或命令通道关闭才退出）；每个
 /// Build 携带**本请求**的 abort/rendezvous Arc（无条件更新）并替换 tp4
-///（旧请求设备资源随旧 tp4 释放）。panic 被捕获：drop tp4（设备状态未
+///（旧请求设备资源随旧 tp4 释放）；FreeRequest 只释放请求工作区、暂存
+/// 已融合权重供下一 Build。panic 被捕获：drop tp4 与暂存权重（设备状态
 /// 知，强制下次 Build 重建）+ 记 abort + rendezvous.abort + 回 Failed，
 /// 然后**继续命令循环**等待下一请求（不退出常驻线程）。
 #[cfg(feature = "sm70")]
@@ -1930,6 +1936,8 @@ fn worker_main(rank: usize, cmd_rx: mpsc::Receiver<WorkerCmd>, reply_tx: mpsc::S
     let mut abort: Option<Arc<AbortFlag>> = None;
     let mut rendezvous: Option<Arc<CommRendezvous>> = None;
     let mut built = false;
+    // FreeRequest 释放后暂存的已融合权重（下一 Build 直接复用）。
+    let mut retained_weights: Option<crate::weights::load::DeviceRankWeights> = None;
     loop {
         let cmd = match cmd_rx.recv() {
             Ok(cmd) => cmd,
@@ -1946,10 +1954,29 @@ fn worker_main(rank: usize, cmd_rx: mpsc::Receiver<WorkerCmd>, reply_tx: mpsc::S
             rendezvous = Some(Arc::clone(cmd_rdv));
         }
         match std::panic::catch_unwind(AssertUnwindSafe(|| {
+            if matches!(cmd, WorkerCmd::FreeRequest) {
+                // 释放本 rank 请求工作区：只移交已融合权重供下一 Build，
+                // 热缓冲/arena 随 tp4 释放。
+                return match tp4.take() {
+                    Some(request) => {
+                        retained_weights = Some(request.into_weights());
+                        HandleOutcome::Reply(WorkerMsg::FreeDone(rank, Ok(())))
+                    }
+                    None => HandleOutcome::Reply(WorkerMsg::FreeDone(
+                        rank,
+                        Err(Error::other(format!(
+                            "rank {rank}：FreeRequest 时无在途 tp4（未构建或已释放）"
+                        ))
+                        .with_rank(rank)),
+                    )),
+                };
+            }
             let retained = if let WorkerCmd::Build { reuse_weights, .. } = &cmd {
-                tp4.take()
-                    .filter(|_| *reuse_weights)
-                    .map(Tp4Request::into_weights)
+                retained_weights.take().or_else(|| {
+                    tp4.take()
+                        .filter(|_| *reuse_weights)
+                        .map(Tp4Request::into_weights)
+                })
             } else {
                 None
             };
@@ -1981,6 +2008,8 @@ fn worker_main(rank: usize, cmd_rx: mpsc::Receiver<WorkerCmd>, reply_tx: mpsc::S
                 let stage = if built { "已构建" } else { "未构建" };
                 // panic 不退出常驻线程——drop tp4 强制下次 Build 重建。
                 tp4 = None;
+                // panic 后设备状态未知，暂存权重一并作废，强制完整重建。
+                retained_weights = None;
                 built = false;
                 if let Some(flag) = abort.as_ref() {
                     flag.mark_failed(rank);
@@ -2001,8 +2030,10 @@ fn worker_main(rank: usize, cmd_rx: mpsc::Receiver<WorkerCmd>, reply_tx: mpsc::S
             }
         }
     }
-    // 逆序释放：先 tp4（设备权重 + 热缓冲），后 RankContext（会话与内置流）。
+    // 逆序释放：先 tp4（设备权重 + 热缓冲）与暂存权重（设备缓冲），
+    // 后 RankContext（会话与内置流）。
     drop(tp4);
+    drop(retained_weights);
     drop(ctx);
 }
 
@@ -2171,6 +2202,13 @@ fn handle_command(
                 Ok(()) => HandleOutcome::Reply(WorkerMsg::Refiner(rank, Ok(refiner))),
                 Err(err) => HandleOutcome::Reply(fail(err.with_rank(rank))),
             }
+        }
+        WorkerCmd::FreeRequest => {
+            // worker 循环在分发前直接处理；到此处说明调用序被破坏。
+            HandleOutcome::Reply(fail(
+                Error::other(format!("rank {rank}：FreeRequest 不应进入 handle_command"))
+                    .with_rank(rank),
+            ))
         }
         WorkerCmd::Shutdown => HandleOutcome::Exit,
     }
@@ -3417,6 +3455,52 @@ impl Engine {
         Ok(())
     }
 
+    /// 释放一条已完成请求的每请求设备资源：各 rank 仅保留已融合权重
+    /// （供下一 Build 复用），热缓冲/arena 与 driver 侧 `live` 释放；
+    /// 常驻权重、工作线程、会话与事件池不动。
+    ///
+    /// 批量复用路径在采样结束后、VAE 解码前调用：VAE 权重与解码工作区
+    /// 须落在腾出的显存内，不能叠加在常驻 DiT 权重与请求工作区之上。
+    ///
+    /// 错误条件：无在途请求 / 请求未完成（Other）。释放后新请求只能经
+    /// `reuse_for_request` / `sample_request` / `next_window` 建立。
+    pub(crate) fn release_request_workspace(&mut self) -> Result<()> {
+        let live = self
+            .live
+            .as_ref()
+            .ok_or_else(|| Error::other("release_request_workspace: 无在途请求（live 为空）"))?;
+        if live.lifecycle.state() != RequestState::Idle {
+            return Err(Error::other(format!(
+                "release_request_workspace: 请求未完成（当前 {:?}；须先 complete_request）",
+                live.lifecycle.state()
+            )));
+        }
+        for rank in 0..WORLD_SIZE {
+            if self.workers[rank].cmd.send(WorkerCmd::FreeRequest).is_err() {
+                return Err(Error::other(format!(
+                    "rank {rank} FreeRequest 命令下发失败（worker 已离开）"
+                ))
+                .with_rank(rank));
+            }
+        }
+        // 收齐四条 FreeDone（rank 序）。
+        for (rank, msg) in self.recv_round()?.into_iter().enumerate() {
+            match msg {
+                WorkerMsg::FreeDone(rank_at, Ok(())) if rank_at == rank => {}
+                WorkerMsg::FreeDone(_, Err(err)) => return Err(err),
+                WorkerMsg::Failed(_, err) => return Err(err),
+                other => {
+                    return Err(Error::other(format!(
+                        "rank {} 期望 FreeDone 消息，实际收到其他消息",
+                        other.rank()
+                    )));
+                }
+            }
+        }
+        self.live = None;
+        Ok(())
+    }
+
     /// 同一次生成的异形子窗。前窗速度全部读回后才可切换，模型与适配器不变。
     pub(crate) fn next_window(
         &mut self,
@@ -3439,6 +3523,46 @@ impl Engine {
             audio_shape,
             sv,
             sa,
+        )
+    }
+
+    /// 在同一底模与 LoRA 上切换到下一条请求：保留四卡设备权重，只重建
+    /// 通信组、前缀/refiner/热缓冲并重算新 context 的 refiner。
+    ///
+    /// 供批量生成在同一进程内复用 DiT 权重；普通单请求仍走
+    /// [`Engine::sample_request`] 的完整生命周期。上一请求须已完成、失败
+    /// 或取消；若仍 Active 直接拒绝。
+    pub(crate) fn reuse_for_request(
+        &mut self,
+        prefix: Option<Arc<crate::dit::tp4::Prefix>>,
+        context: &[f32],
+        video: &[f32],
+        video_shape: [usize; 4],
+        audio: &[f32],
+        audio_shape: [usize; 3],
+        shift_video: f32,
+        shift_audio: f32,
+    ) -> Result<()> {
+        if let Some(live) = self.live.as_ref() {
+            if live.lifecycle.state() == RequestState::Active {
+                return Err(Error::spec(
+                    "reuse_for_request: 存在进行中的请求，须先完成（sample）或取消（cancel）后再提交新请求",
+                ));
+            }
+        }
+        if self.live.take().is_some() {
+            self.drain_until_quiet(8, Duration::from_millis(50));
+        }
+        self.prefix = prefix;
+        self.start_request(
+            true,
+            context,
+            video,
+            video_shape,
+            audio,
+            audio_shape,
+            shift_video,
+            shift_audio,
         )
     }
 

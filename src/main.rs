@@ -8,6 +8,7 @@
 //! `--features sm70`。退出码：成功 0，参数/请求/校验失败 1，执行失败 2。
 //! `CUDA_VISIBLE_DEVICES` 由调用方设置，程序不检查、终止或驱逐其他用户进程。
 
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -29,6 +30,7 @@ use v100h3rt::pipeline::gpu::{AsyncMuxOptions, GpuGenerateOptions, build_gpu_exe
 use v100h3rt::pipeline::prompt::PromptHost;
 use v100h3rt::pipeline::prompt_store;
 use v100h3rt::pipeline::window::WindowPlan;
+use v100h3rt::pipeline::{Family, Reference};
 use v100h3rt::text::bpe::{LabelSpec, Tokenizer};
 use v100h3rt::text::qwen::{Qwen, QwenConfig};
 use v100h3rt::text::vision::{Vision, VisionConfig};
@@ -66,7 +68,15 @@ fn main() -> ExitCode {
         .unwrap_or(false)
         && matches!(
             args.first().map(String::as_str),
-            Some("inspect" | "sample" | "generate" | "encode-prompt" | "capability")
+            Some(
+                "inspect"
+                    | "sample"
+                    | "generate"
+                    | "encode-prompt"
+                    | "encode-prompts"
+                    | "generate-batch"
+                    | "capability"
+            )
         )
     {
         print_help();
@@ -77,6 +87,8 @@ fn main() -> ExitCode {
         Some("sample") => run_sample(&args[1..]),
         Some("generate") => run_generate(&args[1..]),
         Some("encode-prompt") => run_encode(&args[1..]),
+        Some("encode-prompts") => run_encode_prompts(&args[1..]),
+        Some("generate-batch") => run_generate_batch(&args[1..]),
         Some("capability") => run_capability(),
         _ => {
             print_help();
@@ -119,6 +131,19 @@ fn print_help() {
         "        [--reference-image <png>]... [--image <png>]... [--video <mp4>]... [--audio <wav>]..."
     );
     eprintln!("        [--ffmpeg <bin>] [--ffprobe <bin>] [--overwrite] [--host-reference]");
+    eprintln!("  v100h3rt encode-prompts --requests-dir <dir> --output-dir <prompt-bank> \\");
+    eprintln!(
+        "        --catalog-root <models> --backend-config <json> [--ffmpeg <bin>] [--ffprobe <bin>]"
+    );
+    eprintln!("        [--overwrite] [--host-reference]");
+    eprintln!("  v100h3rt generate-batch --prompt-dir <prompt-bank> --catalog-root <models> \\");
+    eprintln!(
+        "        [--output-dir <videos>] [--budget <bytes>] [--window <max_latent_t>[:overlap]]"
+    );
+    eprintln!(
+        "        [--lora-catalog <catalog.json>] [--backend-config <json>] [--ffmpeg <bin>] [--ffprobe <bin>]"
+    );
+    eprintln!("        [--save-wav | --video-only] [--overwrite] [--host-reference]");
     eprintln!("  v100h3rt capability");
     eprintln!("  v100h3rt --help | --version");
     eprintln!(
@@ -134,6 +159,10 @@ fn print_help() {
          几何、seed、steps、output 与模型路径；提示词文本/文本模型/参考素材\
          变化时拒绝复用（seed/steps/output 等采样参数可改）。"
     );
+    eprintln!(
+        "说明：encode-prompts 对 --requests-dir 下的全部 *.json 请求逐条编码，输出自包含的提示词目录；\
+         generate-batch 从该目录批量加载 context，完成采样、VAE 解码与封装，默认写到 <prompt-bank>/outputs/<id>.mp4。"
+    );
     eprintln!("示例：先 encode-prompt 保存提示词，再 generate --saved-prompt 复用：");
     eprintln!("  v100h3rt encode-prompt --request <request.json> --catalog-root <models> \\");
     eprintln!("        --backend-config <json> --output <prompt.safetensors>");
@@ -141,6 +170,11 @@ fn print_help() {
     eprintln!(
         "        --saved-prompt <prompt.safetensors> --budget 16000000000 [--output <out.mp4>]"
     );
+    eprintln!("示例：批量编码后再批量生成：");
+    eprintln!("  v100h3rt encode-prompts --requests-dir requests --output-dir prompt-bank \\");
+    eprintln!("        --catalog-root <models> --backend-config <json>");
+    eprintln!("  v100h3rt generate-batch --prompt-dir prompt-bank --catalog-root <models> \\");
+    eprintln!("        --output-dir videos --budget 16000000000");
 }
 
 struct Options {
@@ -936,6 +970,165 @@ fn parse_encode_options(args: &[String]) -> Result<EncodeOptions, String> {
         output: output.ok_or_else(|| "缺少 --output".to_owned())?,
         overwrite,
     })
+}
+
+/// 批量提示词目录的格式标识与清单文件名。
+const BATCH_FORMAT: &str = "v100h3rt-batch-v1";
+const BATCH_MANIFEST_NAME: &str = "batch.json";
+
+/// 批量编码选项：读取 `requests_dir` 下的全部 `*.json` 请求，把编码结果
+/// 与规范化请求快照写入 `output_dir`。
+struct EncodePromptsOptions {
+    requests_dir: String,
+    output_dir: String,
+    catalog_root: String,
+    ffmpeg: Option<String>,
+    ffprobe: Option<String>,
+    host_reference: bool,
+    backend_config: String,
+    overwrite: bool,
+}
+
+fn parse_encode_prompts_options(args: &[String]) -> Result<EncodePromptsOptions, String> {
+    let mut requests_dir = None;
+    let mut output_dir = None;
+    let mut catalog_root = None;
+    let mut ffmpeg = None;
+    let mut ffprobe = None;
+    let mut host_reference = false;
+    let mut backend_config = None;
+    let mut overwrite = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--requests-dir" => requests_dir = Some(value(args, &mut i, "--requests-dir")?),
+            "--output-dir" => output_dir = Some(value(args, &mut i, "--output-dir")?),
+            "--catalog-root" | "--model-dir" => {
+                catalog_root = Some(value(args, &mut i, "--model-dir/--catalog-root")?)
+            }
+            "--ffmpeg" => ffmpeg = Some(value(args, &mut i, "--ffmpeg")?),
+            "--ffprobe" => ffprobe = Some(value(args, &mut i, "--ffprobe")?),
+            "--host-reference" => host_reference = true,
+            "--backend-config" => backend_config = Some(value(args, &mut i, "--backend-config")?),
+            "--overwrite" | "--force" => overwrite = true,
+            other => return Err(format!("未知参数 {other}")),
+        }
+        i += 1;
+    }
+    Ok(EncodePromptsOptions {
+        requests_dir: requests_dir.ok_or_else(|| "缺少 --requests-dir".to_owned())?,
+        output_dir: output_dir.ok_or_else(|| "缺少 --output-dir".to_owned())?,
+        catalog_root: catalog_root.ok_or_else(|| "缺少 --catalog-root".to_owned())?,
+        ffmpeg,
+        ffprobe,
+        host_reference,
+        backend_config: backend_config.ok_or_else(|| "缺少 --backend-config".to_owned())?,
+        overwrite,
+    })
+}
+
+/// 批量生成选项：从提示词目录读取 manifest、请求快照与 context，逐条
+/// 采样、解码、封装。输出默认为 `<prompt-dir>/outputs/<id>.mp4`。
+struct GenerateBatchOptions {
+    prompt_dir: String,
+    output_dir: Option<String>,
+    catalog_root: String,
+    lora_catalog: Option<String>,
+    ffmpeg: Option<String>,
+    ffprobe: Option<String>,
+    budget: usize,
+    host_reference: bool,
+    backend_config: Option<String>,
+    save_wav: bool,
+    video_only: bool,
+    window: Option<(usize, usize)>,
+    overwrite: bool,
+}
+
+fn parse_generate_batch_options(args: &[String]) -> Result<GenerateBatchOptions, String> {
+    let mut prompt_dir = None;
+    let mut output_dir = None;
+    let mut catalog_root = None;
+    let mut lora_catalog = None;
+    let mut ffmpeg = None;
+    let mut ffprobe = None;
+    let mut budget = 0usize;
+    let mut host_reference = false;
+    let mut backend_config = None;
+    let mut save_wav = false;
+    let mut video_only = false;
+    let mut window = None;
+    let mut overwrite = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--prompt-dir" => prompt_dir = Some(value(args, &mut i, "--prompt-dir")?),
+            "--output-dir" => output_dir = Some(value(args, &mut i, "--output-dir")?),
+            "--catalog-root" | "--model-dir" => {
+                catalog_root = Some(value(args, &mut i, "--model-dir/--catalog-root")?)
+            }
+            "--lora-catalog" => lora_catalog = Some(value(args, &mut i, "--lora-catalog")?),
+            "--ffmpeg" => ffmpeg = Some(value(args, &mut i, "--ffmpeg")?),
+            "--ffprobe" => ffprobe = Some(value(args, &mut i, "--ffprobe")?),
+            "--budget" => {
+                let text = value(args, &mut i, "--budget")?;
+                budget = text
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|b| *b > 0)
+                    .ok_or_else(|| "budget 必须为正整数（字节）".to_owned())?;
+            }
+            "--host-reference" => host_reference = true,
+            "--backend-config" => backend_config = Some(value(args, &mut i, "--backend-config")?),
+            "--save-wav" => save_wav = true,
+            "--video-only" => video_only = true,
+            "--overwrite" | "--force" => overwrite = true,
+            "--window" => {
+                let text = value(args, &mut i, "--window")?;
+                let (max_t_text, overlap_text) = match text.split_once(':') {
+                    Some((max_t, overlap)) => (max_t, overlap),
+                    None => (text.as_str(), "2"),
+                };
+                let max_t = max_t_text
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|t| *t >= 2)
+                    .ok_or_else(|| "--window 每窗最大 latent 帧须为 ≥2 的整数".to_owned())?;
+                let overlap = overlap_text
+                    .parse::<usize>()
+                    .ok()
+                    .ok_or_else(|| "--window 重叠须为非负整数（缺省 2）".to_owned())?;
+                window = Some((max_t, overlap));
+            }
+            other => return Err(format!("未知参数 {other}")),
+        }
+        i += 1;
+    }
+    if video_only && save_wav {
+        return Err("--video-only 不能与 --save-wav 同用".into());
+    }
+    Ok(GenerateBatchOptions {
+        prompt_dir: prompt_dir.ok_or_else(|| "缺少 --prompt-dir".to_owned())?,
+        output_dir,
+        catalog_root: catalog_root.ok_or_else(|| "缺少 --model-dir/--catalog-root".to_owned())?,
+        lora_catalog,
+        ffmpeg,
+        ffprobe,
+        budget,
+        host_reference,
+        backend_config,
+        save_wav,
+        video_only,
+        window,
+        overwrite,
+    })
+}
+
+#[derive(Clone, Debug)]
+struct BatchManifestJob {
+    id: String,
+    prompt: String,
+    request: String,
 }
 
 /// 直接命令行参数生成的临时请求文件；执行结束前保持其目录存在，
@@ -1783,6 +1976,885 @@ fn run_encode(args: &[String]) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+// ===========================================================================
+// encode-prompts / generate-batch：提示词目录批处理
+// ===========================================================================
+
+struct PreparedEncodeJob {
+    id: String,
+    request: GenerateRequest,
+}
+
+struct PreparedGenerateJob {
+    id: String,
+    request: GenerateRequest,
+    store: prompt_store::PromptStore,
+    options: GenerateOptions,
+}
+
+fn validate_batch_job_id(id: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id == "."
+        || id == ".."
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains('\0')
+    {
+        return Err(format!("批量任务 id 非法：{id:?}"));
+    }
+    Ok(())
+}
+
+fn collect_request_files(dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|error| format!("读取请求目录 {} 失败：{error}", dir.display()))?;
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("遍历请求目录失败：{error}"))?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_json = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.eq_ignore_ascii_case("json"))
+            .unwrap_or(false);
+        if is_json {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    if paths.is_empty() {
+        return Err(format!("请求目录中没有 *.json 文件：{}", dir.display()));
+    }
+    let mut ids = HashSet::new();
+    let mut jobs = Vec::with_capacity(paths.len());
+    for path in paths {
+        let id = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .ok_or_else(|| format!("请求文件名不是有效 UTF-8：{}", path.display()))?
+            .to_owned();
+        validate_batch_job_id(&id)?;
+        if !ids.insert(id.clone()) {
+            return Err(format!("批量任务 id 重复：{id}"));
+        }
+        jobs.push((id, path));
+    }
+    Ok(jobs)
+}
+
+fn absolute_request_path(
+    request: &GenerateRequest,
+    path: &Path,
+    cwd: &Path,
+) -> Result<String, String> {
+    let resolved = request.resolve(path);
+    let text = resolved
+        .to_str()
+        .ok_or_else(|| format!("素材路径不是有效 UTF-8：{}", resolved.display()))?;
+    let absolute = absolute_lexical(text, cwd)?;
+    absolute
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| format!("素材绝对路径不是有效 UTF-8：{}", absolute.display()))
+}
+
+fn normalized_batch_request_json(
+    request: &GenerateRequest,
+    id: &str,
+    cwd: &Path,
+) -> Result<String, String> {
+    let family = match request.family {
+        Family::Ref2va => "ref2va",
+    };
+    let mut references = Vec::new();
+    for reference in &request.references {
+        match reference {
+            Reference::Picture(path) => references.push(format!(
+                "{{\"picture\":{}}}",
+                json_quote(&absolute_request_path(request, path, cwd)?)
+            )),
+            Reference::Clip { video, soundtrack } => {
+                let mut fields = vec![format!(
+                    "\"video\":{}",
+                    json_quote(&absolute_request_path(request, video, cwd)?)
+                )];
+                if let Some(soundtrack) = soundtrack {
+                    fields.push(format!(
+                        "\"soundtrack\":{}",
+                        json_quote(&absolute_request_path(request, soundtrack, cwd)?)
+                    ));
+                }
+                references.push(format!("{{{}}}", fields.join(",")));
+            }
+            Reference::Audio(path) => references.push(format!(
+                "{{\"audio\":{}}}",
+                json_quote(&absolute_request_path(request, path, cwd)?)
+            )),
+        }
+    }
+    let mut fields = vec![
+        format!("\"family\":{}", json_quote(family)),
+        format!("\"prompt\":{}", json_quote(&request.prompt)),
+        format!("\"width\":{}", request.width),
+        format!("\"height\":{}", request.height),
+        format!("\"frames\":{}", request.frames_req),
+        format!("\"seed\":{}", request.seed),
+        format!("\"steps\":{}", request.steps),
+        format!(
+            "\"models\":{{\"dit\":{},\"text\":{},\"video_vae\":{},\"audio_vae\":{}}}",
+            json_quote(&request.models.dit),
+            json_quote(&request.models.text),
+            json_quote(&request.models.video_vae),
+            json_quote(&request.models.audio_vae)
+        ),
+    ];
+    if let Some(turbo) = &request.turbo {
+        fields.push(format!(
+            "\"turbo\":{{\"path\":{},\"strength\":{}}}",
+            json_quote(&turbo.path),
+            turbo.strength
+        ));
+    }
+    if !references.is_empty() {
+        fields.push(format!("\"references\":[{}]", references.join(",")));
+    }
+    fields.push(format!(
+        "\"output\":{}",
+        json_quote(&format!("../outputs/{id}.mp4"))
+    ));
+    Ok(format!("{{{}}}", fields.join(",")))
+}
+
+fn write_batch_manifest(dir: &Path, jobs: &[BatchManifestJob]) -> Result<(), String> {
+    let mut lines = vec![
+        "{".to_owned(),
+        format!("  \"format\": {},", json_quote(BATCH_FORMAT)),
+        "  \"jobs\": [".to_owned(),
+    ];
+    for (index, job) in jobs.iter().enumerate() {
+        let comma = if index + 1 == jobs.len() { "" } else { "," };
+        lines.push(format!(
+            "    {{\"id\":{},\"prompt\":{},\"request\":{}}}{comma}",
+            json_quote(&job.id),
+            json_quote(&job.prompt),
+            json_quote(&job.request)
+        ));
+    }
+    lines.push("  ]".to_owned());
+    lines.push("}".to_owned());
+    let text = lines.join("\n") + "\n";
+    std::fs::write(dir.join(BATCH_MANIFEST_NAME), text)
+        .map_err(|error| format!("写入批量清单失败：{error}"))
+}
+
+fn validate_batch_relative_path(value: &str, label: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{label} 不能为空"));
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return Err(format!("{label} 必须是相对提示词目录的路径：{value}"));
+    }
+    let mut normal = 0usize;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => normal += 1,
+            _ => return Err(format!("{label} 不能包含 . / ..：{value}")),
+        }
+    }
+    if normal == 0 || value.contains('\\') {
+        return Err(format!("{label} 路径非法：{value}"));
+    }
+    Ok(())
+}
+
+fn read_batch_manifest(prompt_dir: &Path) -> Result<Vec<BatchManifestJob>, String> {
+    let path = prompt_dir.join(BATCH_MANIFEST_NAME);
+    let text = std::fs::read_to_string(&path)
+        .map_err(|error| format!("读取批量清单 {} 失败：{error}", path.display()))?;
+    let root = v100h3rt::json::parse(&text).map_err(|error| {
+        format!(
+            "批量清单 JSON 解析失败：{}（offset {}）",
+            error.message, error.offset
+        )
+    })?;
+    let entries = root
+        .as_object()
+        .ok_or_else(|| "批量清单顶层必须是对象".to_owned())?;
+    let mut format = None;
+    let mut items = None;
+    for (key, value) in entries {
+        match key.as_str() {
+            "format" => {
+                format = Some(
+                    value
+                        .as_str()
+                        .ok_or_else(|| "批量清单 format 必须是字符串".to_owned())?,
+                )
+            }
+            "jobs" => {
+                items = Some(
+                    value
+                        .as_array()
+                        .ok_or_else(|| "批量清单 jobs 必须是数组".to_owned())?,
+                )
+            }
+            other => return Err(format!("批量清单未知字段 {other:?}")),
+        }
+    }
+    let format = format.ok_or_else(|| "批量清单缺少 format".to_owned())?;
+    if format != BATCH_FORMAT {
+        return Err(format!(
+            "批量清单 format 不符：实际 {format:?}，期望 {BATCH_FORMAT:?}"
+        ));
+    }
+    let items = items.ok_or_else(|| "批量清单缺少 jobs".to_owned())?;
+    if items.is_empty() {
+        return Err("批量清单 jobs 不能为空".to_owned());
+    }
+    let mut jobs = Vec::with_capacity(items.len());
+    let mut ids = HashSet::new();
+    let mut prompts = HashSet::new();
+    let mut requests = HashSet::new();
+    for (index, item) in items.iter().enumerate() {
+        let fields = item
+            .as_object()
+            .ok_or_else(|| format!("批量清单 jobs[{index}] 必须是对象"))?;
+        let mut id = None;
+        let mut prompt = None;
+        let mut request = None;
+        for (key, value) in fields {
+            let slot = match key.as_str() {
+                "id" => &mut id,
+                "prompt" => &mut prompt,
+                "request" => &mut request,
+                other => return Err(format!("批量清单 jobs[{index}] 未知字段 {other:?}")),
+            };
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("批量清单 jobs[{index}].{key} 必须是字符串"))?;
+            if slot.replace(text.to_owned()).is_some() {
+                return Err(format!("批量清单 jobs[{index}].{key} 重复"));
+            }
+        }
+        let id = id.ok_or_else(|| format!("批量清单 jobs[{index}] 缺少 id"))?;
+        let prompt = prompt.ok_or_else(|| format!("批量清单 jobs[{index}] 缺少 prompt"))?;
+        let request = request.ok_or_else(|| format!("批量清单 jobs[{index}] 缺少 request"))?;
+        validate_batch_job_id(&id)?;
+        validate_batch_relative_path(&prompt, &format!("jobs[{index}].prompt"))?;
+        validate_batch_relative_path(&request, &format!("jobs[{index}].request"))?;
+        if !ids.insert(id.clone()) {
+            return Err(format!("批量清单 id 重复：{id}"));
+        }
+        if !prompts.insert(prompt.clone()) {
+            return Err(format!("批量清单 prompt 路径重复：{prompt}"));
+        }
+        if !requests.insert(request.clone()) {
+            return Err(format!("批量清单 request 路径重复：{request}"));
+        }
+        jobs.push(BatchManifestJob {
+            id,
+            prompt,
+            request,
+        });
+    }
+    Ok(jobs)
+}
+
+fn stamp_now() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0)
+}
+
+fn batch_sibling_temp(target: &Path, tag: &str) -> PathBuf {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("batch");
+    parent.join(format!(
+        ".{name}.{tag}.{}.{}",
+        std::process::id(),
+        stamp_now()
+    ))
+}
+
+fn validate_batch_prompt_output(
+    output_abs: &Path,
+    requests_dir: &Path,
+    overwrite: bool,
+) -> Result<(), String> {
+    if output_abs == requests_dir || requests_dir.starts_with(output_abs) {
+        return Err(format!(
+            "批量输出目录不能等于或包含输入请求目录：输出 {}，请求 {}",
+            output_abs.display(),
+            requests_dir.display()
+        ));
+    }
+    if !output_abs.exists() {
+        return Ok(());
+    }
+    if !output_abs.is_dir() {
+        return Err(format!("批量输出路径不是目录：{}", output_abs.display()));
+    }
+    let nonempty = std::fs::read_dir(output_abs)
+        .map_err(|error| format!("读取批量输出目录失败：{error}"))?
+        .next()
+        .is_some();
+    if !nonempty {
+        return Ok(());
+    }
+    if !overwrite {
+        return Err(format!(
+            "批量输出目录非空：{}；使用 --overwrite 允许替换整个批量目录",
+            output_abs.display()
+        ));
+    }
+    let manifest = output_abs.join(BATCH_MANIFEST_NAME);
+    if !manifest.is_file() {
+        return Err(format!(
+            "拒绝覆盖非批量目录：{}（缺少 {BATCH_MANIFEST_NAME}）",
+            output_abs.display()
+        ));
+    }
+    read_batch_manifest(output_abs)
+        .map_err(|error| format!("拒绝覆盖：已有输出目录的批量清单无效（{error}）"))?;
+    Ok(())
+}
+
+fn publish_batch_dir(stage: &Path, target: &Path) -> Result<(), String> {
+    if !target.exists() {
+        return std::fs::rename(stage, target)
+            .map_err(|error| format!("发布批量目录失败：{error}"));
+    }
+    let backup = batch_sibling_temp(target, "backup");
+    std::fs::rename(target, &backup)
+        .map_err(|error| format!("备份旧批量目录 {} 失败：{error}", target.display()))?;
+    if let Err(error) = std::fs::rename(stage, target) {
+        let _ = std::fs::rename(&backup, target);
+        return Err(format!("发布批量目录失败（已恢复旧目录）：{error}"));
+    }
+    if let Err(error) = std::fs::remove_dir_all(&backup) {
+        eprintln!("警告：旧批量目录备份清理失败 {}：{error}", backup.display());
+    }
+    Ok(())
+}
+
+fn batch_ffmpeg_tool(ffmpeg: &Option<String>, ffprobe: &Option<String>) -> FfmpegTool {
+    match (ffmpeg, ffprobe) {
+        (Some(ffmpeg), Some(ffprobe)) => FfmpegTool::with_paths(ffmpeg.clone(), ffprobe.clone()),
+        (Some(ffmpeg), None) => FfmpegTool::with_paths(ffmpeg.clone(), "ffprobe"),
+        (None, Some(ffprobe)) => FfmpegTool::with_paths("ffmpeg", ffprobe.clone()),
+        (None, None) => FfmpegTool::default_paths(),
+    }
+}
+
+fn run_encode_prompts(args: &[String]) -> ExitCode {
+    let options = match parse_encode_prompts_options(args) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("encode-prompts: {message}");
+            return ExitCode::from(1);
+        }
+    };
+    if !options.host_reference {
+        #[cfg(not(feature = "sm70"))]
+        {
+            println!("GPU 执行需要 --features sm70 构建（项目内 native 运行时与 CUDA 工具链）");
+            println!(
+                "主机参考前向仅允许 --host-reference 调试开关（且须 --backend-config 声明结构）"
+            );
+            println!("CUDA_VISIBLE_DEVICES 由调用方传；本 CLI 不调度显卡、不动其他用户进程");
+            return ExitCode::from(2);
+        }
+    }
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            eprintln!("encode-prompts: 读取当前目录失败：{error}");
+            return ExitCode::from(1);
+        }
+    };
+    let requests_dir = match absolute_lexical(&options.requests_dir, &cwd) {
+        Ok(path) => path,
+        Err(message) => {
+            eprintln!("encode-prompts: {message}");
+            return ExitCode::from(1);
+        }
+    };
+    if !requests_dir.is_dir() {
+        eprintln!(
+            "encode-prompts: 请求目录不存在或不是目录：{}",
+            requests_dir.display()
+        );
+        return ExitCode::from(1);
+    }
+    let output_abs = match absolute_lexical(&options.output_dir, &cwd) {
+        Ok(path) => path,
+        Err(message) => {
+            eprintln!("encode-prompts: {message}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(message) =
+        validate_batch_prompt_output(&output_abs, &requests_dir, options.overwrite)
+    {
+        eprintln!("encode-prompts: {message}");
+        return ExitCode::from(1);
+    }
+    let files = match collect_request_files(&requests_dir) {
+        Ok(files) => files,
+        Err(message) => {
+            eprintln!("encode-prompts: {message}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let mut jobs = Vec::with_capacity(files.len());
+    for (id, path) in files {
+        let request = match GenerateRequest::read(&path) {
+            Ok(request) => request,
+            Err(error) => {
+                eprintln!("encode-prompts: 任务 {id} 读取失败：{error}");
+                return ExitCode::from(1);
+            }
+        };
+        if let Err(message) =
+            validate_generate_preflight(&request, &options.catalog_root, None, false)
+        {
+            eprintln!("encode-prompts: 任务 {id} 预检查失败：{message}");
+            return ExitCode::from(1);
+        }
+        jobs.push(PreparedEncodeJob { id, request });
+    }
+    let first = &jobs[0];
+    for job in &jobs[1..] {
+        if job.request.models != first.request.models
+            || job.request.turbo != first.request.turbo
+            || job.request.steps != first.request.steps
+        {
+            eprintln!(
+                "encode-prompts: 任务 {} 与 {} 的模型/turbo/steps 不一致；同一批量必须共享，便于后续一次装载模型批量采样",
+                first.id, job.id
+            );
+            return ExitCode::from(1);
+        }
+    }
+    let config_path = Path::new(&options.backend_config);
+    let catalog_root = Path::new(&options.catalog_root);
+    let (prompt_host, config_digest) = if options.host_reference {
+        match build_host_prompt_host(config_path, catalog_root, &first.request) {
+            Ok(backend) => backend,
+            Err(message) => {
+                eprintln!("encode-prompts: {message}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        #[cfg(feature = "sm70")]
+        {
+            match build_gpu_prompt_host(config_path, catalog_root, &first.request) {
+                Ok(backend) => backend,
+                Err(message) => {
+                    eprintln!("encode-prompts: {message}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        #[cfg(not(feature = "sm70"))]
+        {
+            unreachable!("默认构建非 --host-reference 已在构建门控退出（2）")
+        }
+    };
+    // 仅批量编码跨提示词保留 Qwen/视觉塔 GPU 会话；单条 generate 的
+    // PromptHost 默认在 forward 返回时释放，避免与随后 DiT 叠加显存。
+    prompt_host.retain_gpu_cache_across_prompts();
+    let tool = batch_ffmpeg_tool(&options.ffmpeg, &options.ffprobe);
+    let parent = output_abs.parent().unwrap_or_else(|| Path::new("."));
+    if let Err(error) = std::fs::create_dir_all(parent) {
+        eprintln!("encode-prompts: 创建输出父目录失败：{error}");
+        return ExitCode::from(2);
+    }
+    let stage = batch_sibling_temp(&output_abs, "stage");
+    let result = (|| -> Result<Vec<(String, prompt_store::EncodeReport)>, String> {
+        std::fs::create_dir_all(stage.join("prompts"))
+            .map_err(|error| format!("创建批量暂存目录失败：{error}"))?;
+        std::fs::create_dir_all(stage.join("requests"))
+            .map_err(|error| format!("创建请求快照目录失败：{error}"))?;
+        let mut manifest_jobs = Vec::with_capacity(jobs.len());
+        let mut reports = Vec::with_capacity(jobs.len());
+        for (index, job) in jobs.iter().enumerate() {
+            let normalized = normalized_batch_request_json(&job.request, &job.id, &cwd)?;
+            let request_rel = format!("requests/{}.json", job.id);
+            std::fs::write(stage.join(&request_rel), normalized)
+                .map_err(|error| format!("写入任务 {} 请求快照失败：{error}", job.id))?;
+            let prompt_rel = format!("prompts/{}.safetensors", job.id);
+            let prompt_out = stage.join(&prompt_rel);
+            let report = prompt_store::encode_to_file(
+                &job.request,
+                &prompt_host,
+                &tool,
+                &job.request.models.text,
+                &config_digest,
+                &prompt_out,
+                false,
+            )
+            .map_err(|error| format!("任务 {} 编码失败：{error}", job.id))?;
+            println!(
+                "[{}/{}] {}：tokens={} hidden={} 视觉素材={}",
+                index + 1,
+                jobs.len(),
+                job.id,
+                report.token_count,
+                report.hidden,
+                report.materials
+            );
+            manifest_jobs.push(BatchManifestJob {
+                id: job.id.clone(),
+                prompt: prompt_rel,
+                request: request_rel,
+            });
+            reports.push((job.id.clone(), report));
+        }
+        // 整批提示词已编码并落盘：立即归还 Qwen/视觉塔 GPU 显存，再发布目录。
+        prompt_host.release_gpu_cache();
+        write_batch_manifest(&stage, &manifest_jobs)?;
+        publish_batch_dir(&stage, &output_abs)?;
+        Ok(reports)
+    })();
+    // 任一编码任务提前失败也在这里幂等释放缓存后再清理/返回。
+    prompt_host.release_gpu_cache();
+    match result {
+        Ok(reports) => {
+            println!("批量编码完成：{} 条", reports.len());
+            println!("提示词目录：{}", output_abs.display());
+            for (id, report) in reports {
+                println!(
+                    "  {id}：{}（tokens={}，hidden={}，耗时 {:.3} s）",
+                    output_abs
+                        .join(format!("prompts/{id}.safetensors"))
+                        .display(),
+                    report.token_count,
+                    report.hidden,
+                    report.elapsed.as_secs_f64()
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            let _ = std::fs::remove_dir_all(&stage);
+            eprintln!("encode-prompts: {message}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn batch_generate_options(base: &GenerateBatchOptions, prompt_path: &Path) -> GenerateOptions {
+    GenerateOptions {
+        source: GenerateSource::Request(String::new()),
+        catalog_root: base.catalog_root.clone(),
+        lora_catalog: base.lora_catalog.clone(),
+        ffmpeg: base.ffmpeg.clone(),
+        ffprobe: base.ffprobe.clone(),
+        budget: base.budget,
+        host_reference: base.host_reference,
+        backend_config: base.backend_config.clone(),
+        saved_prompt: Some(prompt_path.to_string_lossy().into_owned()),
+        save_latent: None,
+        save_wav: base.save_wav,
+        video_only: base.video_only,
+        window: base.window,
+        overwrite: base.overwrite,
+    }
+}
+
+fn run_generate_batch(args: &[String]) -> ExitCode {
+    let options = match parse_generate_batch_options(args) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("generate-batch: {message}");
+            return ExitCode::from(1);
+        }
+    };
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            eprintln!("generate-batch: 读取当前目录失败：{error}");
+            return ExitCode::from(1);
+        }
+    };
+    let prompt_dir = match absolute_lexical(&options.prompt_dir, &cwd) {
+        Ok(path) => path,
+        Err(message) => {
+            eprintln!("generate-batch: {message}");
+            return ExitCode::from(1);
+        }
+    };
+    if !prompt_dir.is_dir() {
+        eprintln!(
+            "generate-batch: 提示词目录不存在或不是目录：{}",
+            prompt_dir.display()
+        );
+        return ExitCode::from(1);
+    }
+    let output_dir = match &options.output_dir {
+        Some(dir) => match absolute_lexical(dir, &cwd) {
+            Ok(path) => path,
+            Err(message) => {
+                eprintln!("generate-batch: {message}");
+                return ExitCode::from(1);
+            }
+        },
+        None => prompt_dir.join("outputs"),
+    };
+    if output_dir.exists() && !output_dir.is_dir() {
+        eprintln!("generate-batch: 输出路径不是目录：{}", output_dir.display());
+        return ExitCode::from(1);
+    }
+    let manifest = match read_batch_manifest(&prompt_dir) {
+        Ok(jobs) => jobs,
+        Err(message) => {
+            eprintln!("generate-batch: {message}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut pending: Vec<(String, GenerateRequest, PathBuf, GenerateOptions)> =
+        Vec::with_capacity(manifest.len());
+    for item in manifest {
+        let prompt_path = prompt_dir.join(&item.prompt);
+        let request_path = prompt_dir.join(&item.request);
+        if !prompt_path.is_file() {
+            eprintln!(
+                "generate-batch: 任务 {} 的提示词文件不存在：{}",
+                item.id,
+                prompt_path.display()
+            );
+            return ExitCode::from(1);
+        }
+        if !request_path.is_file() {
+            eprintln!(
+                "generate-batch: 任务 {} 的请求快照不存在：{}",
+                item.id,
+                request_path.display()
+            );
+            return ExitCode::from(1);
+        }
+        let mut request = match GenerateRequest::read(&request_path) {
+            Ok(request) => request,
+            Err(error) => {
+                eprintln!("generate-batch: 任务 {} 读取请求失败：{error}", item.id);
+                return ExitCode::from(1);
+            }
+        };
+        if let Err(message) = validate_generate_preflight(
+            &request,
+            &options.catalog_root,
+            options.lora_catalog.as_deref(),
+            options.video_only,
+        ) {
+            eprintln!("generate-batch: 任务 {} 预检查失败：{message}", item.id);
+            return ExitCode::from(1);
+        }
+        if let Some((first_id, first, _, _)) = pending.first() {
+            if request.models != first.models
+                || request.turbo != first.turbo
+                || request.steps != first.steps
+            {
+                eprintln!(
+                    "generate-batch: 任务 {} 与 {} 的模型/turbo/steps 不一致；本批无法复用同一份已装载模型",
+                    first_id, item.id
+                );
+                return ExitCode::from(1);
+            }
+        }
+        request.output = output_dir.join(format!("{}.mp4", item.id));
+        let job_options = batch_generate_options(&options, &prompt_path);
+        if let Err(message) = ensure_output_available(&request, &job_options) {
+            eprintln!("generate-batch: 任务 {} {message}", item.id);
+            return ExitCode::from(1);
+        }
+        pending.push((item.id, request, prompt_path, job_options));
+    }
+    // 同一批共享同一 DiT/backend-config：只读一次 DiT 头并解析一次文本配置摘要。
+    let first_request = &pending[0].1;
+    let dit_path = Path::new(&options.catalog_root).join(&first_request.models.dit);
+    let dit_index = match Index::open(&dit_path) {
+        Ok(index) => index,
+        Err(error) => {
+            eprintln!("generate-batch: 打开 DiT 权重失败：{error}");
+            return ExitCode::from(1);
+        }
+    };
+    let text_dim = match ModelSpec::from_header(&dit_index) {
+        Ok(spec) => spec.text_dim,
+        Err(error) => {
+            eprintln!("generate-batch: DiT 规格推导失败：{error}");
+            return ExitCode::from(1);
+        }
+    };
+    drop(dit_index);
+    let config_digest = match options.backend_config.as_deref() {
+        Some(path) => match text_config_digest(Path::new(path)) {
+            Ok(digest) => Some(digest),
+            Err(message) => {
+                eprintln!("generate-batch: {message}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
+    let tool = batch_ffmpeg_tool(&options.ffmpeg, &options.ffprobe);
+    let mut jobs = Vec::with_capacity(pending.len());
+    for (id, request, prompt_path, job_options) in pending {
+        let store = match prompt_store::load_for_request(
+            &prompt_path,
+            &request,
+            text_dim,
+            &tool,
+            config_digest.as_deref(),
+        ) {
+            Ok(store) => store,
+            Err(error) => {
+                eprintln!("generate-batch: 任务 {id} 复用提示词失败：{error}");
+                return ExitCode::from(1);
+            }
+        };
+        eprintln!(
+            "任务 {id}：复用保存的提示词 {}（L={}，hidden={}）",
+            prompt_path.display(),
+            store.token_count,
+            store.hidden
+        );
+        jobs.push(PreparedGenerateJob {
+            id,
+            request,
+            store,
+            options: job_options,
+        });
+    }
+    if options.host_reference && options.backend_config.is_none() {
+        eprintln!(
+            "generate-batch: --host-reference 需要 --backend-config：Qwen/视觉塔/VAE 结构显式声明（不猜）"
+        );
+        return ExitCode::from(1);
+    }
+    if !options.host_reference {
+        #[cfg(not(feature = "sm70"))]
+        {
+            println!("GPU 执行需要 --features sm70 构建（项目内 native 运行时与 CUDA 工具链）");
+            println!(
+                "主机参考前向仅允许 --host-reference 调试开关（且须 --backend-config 声明结构）"
+            );
+            println!("CUDA_VISIBLE_DEVICES 由调用方传；本 CLI 不调度显卡、不动其他用户进程");
+            return ExitCode::from(2);
+        }
+    }
+    if let Err(error) = std::fs::create_dir_all(&output_dir) {
+        eprintln!("generate-batch: 创建输出目录失败：{error}");
+        return ExitCode::from(2);
+    }
+
+    let total = jobs.len();
+    let mut executor: Option<Executor> = None;
+    for (index, job) in jobs.into_iter().enumerate() {
+        println!("批量生成 [{}/{}]：{}", index + 1, total, job.id);
+        let started = Instant::now();
+        let mut current = if index == 0 {
+            print_stage_plan(&job.request);
+            let mut built = if options.host_reference {
+                match build_host_executor(&job.request, &job.options) {
+                    Ok(executor) => executor,
+                    Err(message) => {
+                        eprintln!("generate-batch: 任务 {} {message}", job.id);
+                        return ExitCode::from(1);
+                    }
+                }
+            } else {
+                #[cfg(feature = "sm70")]
+                {
+                    match build_gpu_generate_executor(&job.request, &job.options) {
+                        Ok(executor) => executor,
+                        Err(message) => {
+                            eprintln!("generate-batch: 任务 {} {message}", job.id);
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
+                #[cfg(not(feature = "sm70"))]
+                {
+                    unreachable!("默认构建非 --host-reference 已在构建门控退出（2）")
+                }
+            };
+            built.reuse_sampler_across_requests();
+            if options.host_reference && options.video_only {
+                built.video_only(options.overwrite);
+            }
+            built
+        } else {
+            let mut reused = executor.take().expect("首条已构造执行器");
+            print_stage_plan(&job.request);
+            if let Err(error) = reused.reset_for_request(job.request.clone(), options.window) {
+                eprintln!("generate-batch: 任务 {} 切换请求失败：{error}", job.id);
+                return ExitCode::from(2);
+            }
+            if options.host_reference {
+                if options.video_only {
+                    reused.video_only(options.overwrite);
+                }
+            } else if !options.video_only {
+                match reused.with_async_mux(64, 16, options.overwrite) {
+                    Ok(executor) => reused = executor,
+                    Err(error) => {
+                        eprintln!("generate-batch: 任务 {} 挂接异步封装失败：{error}", job.id);
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            reused
+        };
+        if let Err(error) =
+            current.inject_saved_prompt(job.store.context.clone(), job.store.tags.clone())
+        {
+            eprintln!(
+                "generate-batch: 任务 {} 注入保存的提示词失败：{error}",
+                job.id
+            );
+            return ExitCode::from(1);
+        }
+        eprintln!("阶段计时 初始化 {:.3} s", started.elapsed().as_secs_f64());
+        match current.run() {
+            Ok(report) => {
+                println!("任务 {} 完成：", job.id);
+                print_generate_report(&report);
+                println!("  耗时：{:.3} s", started.elapsed().as_secs_f64());
+                executor = Some(current);
+            }
+            Err(stage_error) => {
+                eprintln!(
+                    "generate-batch: 任务 {} 阶段 {:?} 执行失败：{}",
+                    job.id, stage_error.stage, stage_error.source
+                );
+                if stage_error.requested_bytes > 0 {
+                    eprintln!("  本次申请：{} 字节", stage_error.requested_bytes);
+                }
+                eprintln!("  耗时：{:.3} s", started.elapsed().as_secs_f64());
+                return ExitCode::from(2);
+            }
+        }
+    }
+    println!(
+        "批量生成完成：{} 条，输出目录：{}",
+        total,
+        output_dir.display()
+    );
+    ExitCode::SUCCESS
 }
 
 // ---------------- --host-reference 后端构造（结构显式声明，不猜） ----------------

@@ -20,7 +20,7 @@
 
 **4×V100 SXM2 16 GiB，FP16 全局注意力，无稀疏、无分块、无分窗。** 使用单张参考图、Ref8 v1.1 Turbo LoRA、8 步、固定种子 42，生成 24 fps 静音 MP4。
 
-*每卡限制最大功耗200 W，核心频率上限 1297 MHz。300w 1530mHz预估再次加速10%*
+下表为每卡功耗上限 200 W、核心频率上限 1297 MHz 的实测结果。
 
 | 分辨率 |  时长 | 端到端耗时 | 采样峰值 / 卡 | 全程峰值 / 卡 |
 | ------ | ----: | ---------: | ------------: | ------------: |
@@ -39,7 +39,7 @@
 
 1080p 生成 10 秒时，仅 DiT 权重和工作区每卡就需要 **16.02 GiB**，工作区分配失败。较短视频的显存峰值主要来自 Qwen 文本编码。
 
-### 720p · 5 秒各阶段耗时
+### 720p · 5 秒各阶段耗时（200 W）
 
 | 阶段                                     |                耗时 |
 | ---------------------------------------- | ------------------: |
@@ -52,9 +52,26 @@
 | 进程启动、退出等未单独计时的开销（差额） |             1.564 s |
 | **端到端合计**                     | **214.530 s** |
 
+### 720p · 5 秒各阶段耗时（300 W，锁频 1400 MHz）
+
+保持同一张参考图、提示词、种子、几何和预打包权重，将每卡功耗上限提高到 300 W，并把核心频率锁定在 1400 MHz（`nvidia-smi` 实际档位为 1402 MHz）复测。采样阶段 8 步每步前向从约 15.4 s 降到约 12.9 s；端到端从 214.530 s 降到 194.536 s，耗时减少 19.994 s（−9.32%，等效吞吐约 +10.3%）。
+
+| 阶段                                     | 200 W / 1297 MHz | 300 W / 1400 MHz |          变化 |
+| ---------------------------------------- | ---------------: | ---------------: | ------------: |
+| 初始化                                   |          12.873 s |          14.125 s |       +1.252 s |
+| 提示词编码（含 Qwen 加载）               |          30.417 s |          31.019 s |       +0.602 s |
+| 参考图编码                               |           4.370 s |           4.320 s |       −0.050 s |
+| 采样（含 DiT 加载和 refiner）            |         142.810 s |         121.452 s |      −21.358 s |
+| 视频解码（含 VAE 上传）                  |          19.832 s |          19.475 s |       −0.357 s |
+| MP4 封装                                 |           2.664 s |           2.588 s |       −0.076 s |
+| 进程启动、退出等未单独计时的开销（差额） |           1.564 s |           1.557 s |       −0.007 s |
+| **端到端合计**                     |     **214.530 s** |     **194.536 s** | **−19.994 s** |
+
+采样阶段耗时减少 14.96%（等效吞吐约 +17.6%）。采样 8 步期间，每卡实测平均功耗约 273–289 W，平均 SM 频率约 1.38 GHz；其余阶段的波动主要来自页缓存和系统负载。200 W 与 300 W 两次运行生成的未裁切 `720p5s` 原始 MP4 逐字节一致（SHA-256 `8b26a335...f36274`），裁切后为 1280×720、24 fps、120 帧、5.000 s。
+
 ### 固定输入、换种子生成一条新视频的耗时估算
 
-假设复用模型权重、提示词和参考图的编码结果，以及 refiner 输出，**720p 生成 5 秒视频约需 144.8 秒**。
+下表按 200 W 配置估算：假设复用模型权重、提示词和参考图的编码结果，以及 refiner 输出，**720p 生成 5 秒视频约需 144.8 秒**。
 
 | 分辨率 |  时长 |  8 步采样 | 视频解码 | MP4 封装 |                合计 |
 | ------ | ----: | --------: | -------: | -------: | ------------------: |
@@ -86,7 +103,7 @@
 
 ## 预编译包
 
-[下载 Linux x86_64 · SM70 预编译包](https://github.com/Lacus1025/v100H3RT/releases/download/v0.0.1/v100h3rt-0.0.1-linux-x86_64-sm70.tar.gz) · [SHA-256 校验文件](https://github.com/Lacus1025/v100H3RT/releases/download/v0.0.1/SHA256SUMS)
+[下载 Linux x86_64 · SM70 预编译包](https://github.com/Lacus1025/v100H3RT/releases/download/v0.0.2/v100h3rt-0.0.2-linux-x86_64-sm70.tar.gz) · [SHA-256 校验文件](https://github.com/Lacus1025/v100H3RT/releases/download/v0.0.2/SHA256SUMS)
 
 预编译包适用于 glibc 2.43 及以上的 Linux 系统，需安装 NVIDIA 驱动、CUDA 12 运行库、cuBLAS、cuBLASLt、FFmpeg 和 FFprobe。解压后进入包目录，按[模型下载](#模型下载)准备权重，即可运行[快速开始](#快速开始)中的命令。请将 `libh3rt_sm70.so` 与可执行文件放在同一目录。
 
@@ -209,6 +226,43 @@ target/release/v100h3rt generate \
 - 附带 `--backend-config` 时再核 `input_fingerprint` 全值（文本配置段）。
 
 退出码与 `generate` 一致：0 = 成功，1 = 参数/请求/校验失败（含提示词文件复用拒绝），2 = 执行阶段失败。
+
+### encode-prompts / generate-batch：批量编码与批量生成
+
+批量流程把提示词编码和视频生成分成两个目录级步骤。
+
+1. 把一组请求 JSON 放进同一目录（只扫描该目录直接子项中的 `*.json`，文件名去扩展名即任务 `id`，按文件名排序）；
+2. `encode-prompts` 只装载一次文本编码后端，逐条编码并写出自包含的提示词目录；
+3. `generate-batch` 读取该目录中的 `batch.json`、请求快照和全部 `*.safetensors`，先整批校验提示词与输入素材，再**只装载一次 DiT/VAE/采样器**，逐条切换 context、seed 与输出路径完成采样、VAE 解码和封装。
+
+```sh
+# 目录内每个任务对应一个现有请求 JSON，例如 requests/cat.json、requests/dog.json
+target/release/v100h3rt encode-prompts \
+  --requests-dir requests --output-dir prompt-bank \
+  --catalog-root "$MODEL_DIR" --backend-config examples/h3-text.json
+
+# 默认输出到 prompt-bank/outputs/<id>.mp4；也可用 --output-dir 指定成品目录
+target/release/v100h3rt generate-batch \
+  --prompt-dir prompt-bank --output-dir videos \
+  --catalog-root "$MODEL_DIR" --budget 16000000000
+```
+
+提示词目录布局固定且由命令管理：
+
+| 路径 | 内容 |
+| ---- | ---- |
+| `batch.json` | 批量清单，记录 `format: v100h3rt-batch-v1` 与 `id → prompt/request` 映射 |
+| `prompts/<id>.safetensors` | 该任务的 `v100h3rt-prompt-v2` 提示词文件 |
+| `requests/<id>.json` | 规范化请求快照；参考素材路径已转为绝对路径，`seed`、`steps`、几何等采样参数保留 |
+| `outputs/<id>.mp4` | `generate-batch` 默认成品位置（可用 `--output-dir` 覆盖） |
+
+配套约束与行为：
+
+- 同一批任务的 `models`、`turbo` 和 `steps` 必须一致；几何、提示词、seed、参考素材可以逐条不同。模型路径只装载一次，切换到下一条时只重建 Prefix/refiner 与当前请求工作区。每条请求采样结束后先释放其 DiT 请求工作区（四卡已融合权重常驻），GPU VAE 编解码器逐条按需上传、编码阶段结束/解码后释放，不跨请求缓存——VAE 权重与解码工作区不能叠加在常驻 DiT 权重与请求工作区之上（显存 OOM），代价是每条约几秒的 VAE 重新上传。
+- `encode-prompts` 显式开启 GPU 缓存复用并共用同一个 `PromptHost`，不会每条重新装载 Qwen/视觉塔/词嵌入；整批提示词编码并落盘后会立即释放 Qwen/视觉塔 GPU 缓存，再发布批量目录。单条 `encode-prompt` 在单次 `forward` 返回后释放；单条 `generate` 在 Prompt 完成后、进入 Sample 装载 DiT 前释放，避免纯文本模式下约 9 GB 文本编码器显存与 DiT 权重叠加。编码失败会清理暂存目录，不留下半成品提示词目录。
+- 批量提示词输出目录非空时默认拒绝；`--overwrite` 仅替换带有效 `batch.json` 的已有批量目录，不覆盖普通目录。
+- `generate-batch` 在执行前逐条校验提示词文件、输入指纹、素材文件与输出冲突；`--save-wav`、`--video-only`、`--budget`、`--window`、`--lora-catalog` 与 `--ffmpeg/--ffprobe` 的语义沿用单条命令。`--host-reference` 仍需 `--backend-config`；sm70 的保存提示词路径继续跳过 Qwen/词嵌入。
+- 批量命令不暴露 `--seed`/`--steps` 覆盖：每条采样参数保存在对应请求快照里。
 
 ## 分辨率、帧数与显存
 

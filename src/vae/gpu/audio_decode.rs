@@ -466,4 +466,13 @@ impl crate::pipeline::execute::AudioDecoding for AudioDecoderGpu {
     fn decode(&mut self, latent: &[f32], shape: [usize; 3]) -> Result<AudioWaveform> {
         AudioDecoderGpu::decode(self, latent, shape)
     }
+
+    fn decode_segmented(
+        &mut self,
+        latent: &[f32],
+        shape: [usize; 3],
+        segment_frames: usize,
+    ) -> Result<AudioWaveform> {
+        AudioDecoderGpu::decode_segmented(self, latent, shape, segment_frames)
+    }
 }

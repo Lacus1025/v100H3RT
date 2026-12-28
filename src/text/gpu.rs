@@ -2178,209 +2178,306 @@ fn packed_layer(
 /// 文本阶段独占四个逻辑设备。输入 [T,H] 和 [T,3]，输出 [T,H] 主机交接态；
 /// 任何权重、设备或 rank 对账错误均返回失败，退出时释放整组与所有设备权重。
 #[cfg(feature = "sm70")]
-pub(crate) fn encode_tp4(
-    config: &crate::text::qwen::QwenConfig,
-    source: &WeightSource,
-    embeds: &[f32],
-    positions: &[[f32; 3]],
-    deep: &[Vec<u16>],
-) -> Result<Vec<f32>> {
-    use crate::runtime::{comm::Group, device::RankContext};
-    use crate::text::qwen::RANKS;
-    use crate::weights::load::f16_to_f32_bits;
-    let path = match source {
-        WeightSource::Bf16(p) | WeightSource::Fp16(p) | WeightSource::Int4ConvRot(p) => p,
-    };
-    // 显式启用的本机调试缓存。绑定完整权重、配置、输入嵌入与位置；仅保存真实四卡结果。
-    use crate::lora::fingerprint::{Fnv128, fingerprint_bytes, fingerprint_file};
-    let cache = if let Some(dir) = std::env::var_os("H3RT_TEXT_CACHE_DIR") {
-        let mut hash = Fnv128::new();
-        hash.update(format!("h3-text-v1:{config:?}:{source:?}").as_bytes());
-        hash.update(&fingerprint_file(path)?);
-        for level in deep {
-            hash.update(by16(level));
+pub(crate) struct QwenTp4Session {
+    config: QwenConfig,
+    // 字段析构顺序：先释放设备权重，再拆通信组，最后销毁四卡会话。
+    weights: [tp4::RankWeights; RANKS],
+    group: crate::runtime::comm::Group,
+    devices: Vec<crate::runtime::device::RankContext>,
+}
+
+#[cfg(feature = "sm70")]
+impl QwenTp4Session {
+    /// 一次性装载四卡会话、通信组与全部 Qwen 权重；后续每条提示词只复用
+    /// 这份会话做 prefill，不再打开权重、建组或上传。
+    pub(crate) fn load(config: &QwenConfig, source: &WeightSource) -> Result<Self> {
+        use crate::runtime::{comm::Group, device::RankContext};
+        let path = match source {
+            WeightSource::Bf16(p) | WeightSource::Fp16(p) | WeightSource::Int4ConvRot(p) => p,
+        };
+        let start = std::time::Instant::now();
+        let qprof = std::env::var_os("H3RT_QWEN_PROFILE").is_some();
+        let key = crate::weights::stream_pack::Key::new(
+            "qwen",
+            &format!("tp{RANKS}:{config:?}:{:?}", std::mem::discriminant(source)),
+            path,
+            None,
+        )?;
+        if qprof {
+            eprintln!(
+                "QWEN_PROFILE key_ms {:.3}",
+                start.elapsed().as_secs_f64() * 1e3
+            );
         }
-        for v in embeds.iter().chain(positions.iter().flatten()) {
-            hash.update(&v.to_le_bytes());
+        let mut packs = (0..RANKS)
+            .map(|r| key.as_ref().map(|k| k.open(r)).transpose())
+            .collect::<Result<Vec<_>>>()?;
+        let devices = (0..RANKS)
+            .map(|r| RankContext::new(r, r as i32))
+            .collect::<Result<Vec<_>>>()?;
+        let ctxs: [&RankContext; RANKS] = std::array::from_fn(|r| &devices[r]);
+        let group = Group::create(&ctxs)?;
+        let mut weights: [tp4::RankWeights; RANKS] = std::array::from_fn(|_| tp4::RankWeights {
+            layers: Vec::with_capacity(config.layers),
+        });
+        // 四个常驻读线程；零容量通道将预取上限约束为每 rank 一层。
+        let read_ns = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut recv_ns = 0u64;
+        let mut upload_ns = 0u64;
+        let mut wait_ns = 0u64;
+        let loop_start = std::time::Instant::now();
+        if qprof {
+            crate::weights::stream_pack::pack_profile_reset();
         }
-        let file = Path::new(&dir).join(format!("{:032x}.ctx", u128::from_le_bytes(hash.finish())));
-        if file.is_file() {
-            let data = std::fs::read(&file).map_err(|e| Error::io(e.to_string()))?;
-            if data.len() != 16 + embeds.len() * 2 || fingerprint_bytes(&data[16..]) != data[..16] {
-                return Err(Error::spec("Qwen context 缓存长度或校验不符"));
-            }
-            eprintln!("复用已校验的 Qwen TP4 context");
-            return Ok(data[16..]
-                .chunks_exact(2)
-                .map(|b| f32::from_bits(f16_to_f32_bits(u16::from_le_bytes([b[0], b[1]]))))
-                .collect());
-        }
-        Some(file)
-    } else {
-        None
-    };
-    let start = std::time::Instant::now();
-    let qprof = std::env::var_os("H3RT_QWEN_PROFILE").is_some();
-    let key = crate::weights::stream_pack::Key::new(
-        "qwen",
-        &format!("tp{RANKS}:{config:?}:{:?}", std::mem::discriminant(source)),
-        path,
-        None,
-    )?;
-    if qprof {
-        eprintln!(
-            "QWEN_PROFILE key_ms {:.3}",
-            start.elapsed().as_secs_f64() * 1e3
-        );
-    }
-    let mut packs = (0..RANKS)
-        .map(|r| key.as_ref().map(|k| k.open(r)).transpose())
-        .collect::<Result<Vec<_>>>()?;
-    let devices = (0..RANKS)
-        .map(|r| RankContext::new(r, r as i32))
-        .collect::<Result<Vec<_>>>()?;
-    let ctxs: [&RankContext; RANKS] = std::array::from_fn(|r| &devices[r]);
-    let group = Group::create(&ctxs)?;
-    let mut weights: [RankWeights; RANKS] = std::array::from_fn(|_| RankWeights {
-        layers: Vec::with_capacity(config.layers),
-    });
-    // 四个常驻读线程；零容量通道将预取上限约束为每 rank 一层。
-    // driver 独占会话，在上一层 H2D 期间并行读取/校验下一层。
-    let read_ns = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let mut recv_ns = 0u64;
-    let mut upload_ns = 0u64;
-    let mut wait_ns = 0u64;
-    let loop_start = std::time::Instant::now();
-    if qprof {
-        crate::weights::stream_pack::pack_profile_reset();
-    }
-    std::thread::scope(|scope| -> Result<()> {
-        let readers: Vec<_> = packs
-            .iter_mut()
-            .enumerate()
-            .map(|(rank, pack)| {
-                let (tx, rx) = std::sync::mpsc::sync_channel(0);
-                let read_ns = std::sync::Arc::clone(&read_ns);
-                scope.spawn(move || {
-                    for layer in 0..config.layers {
-                        let t0 = std::time::Instant::now();
-                        let item = packed_layer(path, source, config, rank, layer, pack);
-                        read_ns.fetch_add(
-                            t0.elapsed().as_nanos() as u64,
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
-                        let failed = item.is_err();
-                        if tx.send(item).is_err() || failed {
-                            break;
+        std::thread::scope(|scope| -> Result<()> {
+            let readers: Vec<_> = packs
+                .iter_mut()
+                .enumerate()
+                .map(|(rank, pack)| {
+                    let (tx, rx) = std::sync::mpsc::sync_channel(0);
+                    let read_ns = std::sync::Arc::clone(&read_ns);
+                    scope.spawn(move || {
+                        for layer in 0..config.layers {
+                            let t0 = std::time::Instant::now();
+                            let item = packed_layer(path, source, config, rank, layer, pack);
+                            read_ns.fetch_add(
+                                t0.elapsed().as_nanos() as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            let failed = item.is_err();
+                            if tx.send(item).is_err() || failed {
+                                break;
+                            }
                         }
+                    });
+                    rx
+                })
+                .collect();
+            let mut pinned_pool: [Option<crate::weights::load::PinnedBuf>; RANKS] =
+                std::array::from_fn(|_| None);
+            for layer in 0..config.layers {
+                if layer % 5 == 0 {
+                    eprintln!("Qwen TP4 权重：{layer}/{}", config.layers);
+                }
+                let mut hosts = Vec::with_capacity(RANKS);
+                for rx in readers.iter() {
+                    let t0 = std::time::Instant::now();
+                    let host = rx
+                        .recv()
+                        .map_err(|_| Error::other("Qwen 分片转换线程异常"))??;
+                    recv_ns += t0.elapsed().as_nanos() as u64;
+                    hosts.push(host);
+                }
+                let t1 = std::time::Instant::now();
+                for (rank, host) in hosts.iter().enumerate() {
+                    if pinned_pool[rank].is_none() {
+                        let bytes = tp4::layer_bytes(&host.layers[0])?;
+                        pinned_pool[rank] =
+                            Some(crate::weights::load::PinnedBuf::alloc(bytes, bytes)?);
                     }
-                });
-                rx
-            })
-            .collect();
-        let mut pinned_pool: [Option<crate::weights::load::PinnedBuf>; RANKS] =
-            std::array::from_fn(|_| None);
-        for layer in 0..config.layers {
-            if layer % 5 == 0 {
-                eprintln!("Qwen TP4 权重：{layer}/{}", config.layers);
-            }
-            let mut hosts = Vec::with_capacity(RANKS);
-            for (_rank, rx) in readers.iter().enumerate() {
-                let t0 = std::time::Instant::now();
-                let host = rx
-                    .recv()
-                    .map_err(|_| Error::other("Qwen 分片转换线程异常"))??;
-                recv_ns += t0.elapsed().as_nanos() as u64;
-                hosts.push(host);
-            }
-            let t1 = std::time::Instant::now();
-            for (rank, host) in hosts.iter().enumerate() {
-                if pinned_pool[rank].is_none() {
-                    let bytes = tp4::layer_bytes(&host.layers[0])?;
-                    pinned_pool[rank] = Some(crate::weights::load::PinnedBuf::alloc(bytes, bytes)?);
+                }
+                std::thread::scope(|stage_scope| -> Result<()> {
+                    let mut jobs = Vec::with_capacity(RANKS);
+                    for (host, slot) in hosts.iter().zip(pinned_pool.iter_mut()) {
+                        let pinned = slot.as_mut().expect("锁页缓冲已分配");
+                        let layer = &host.layers[0];
+                        jobs.push(stage_scope.spawn(move || tp4::stage_layer_into(layer, pinned)));
+                    }
+                    for job in jobs {
+                        job.join()
+                            .map_err(|_| Error::other("Qwen 锁页暂存线程异常"))??;
+                    }
+                    Ok(())
+                })?;
+                let mut pending = Vec::with_capacity(RANKS);
+                for (rank, host) in hosts.iter().enumerate() {
+                    let pinned = pinned_pool[rank].as_ref().expect("锁页缓冲已分配");
+                    pending.push(tp4::enqueue_staged_layer(
+                        &host.layers[0],
+                        ctxs[rank],
+                        pinned,
+                    )?);
+                }
+                upload_ns += t1.elapsed().as_nanos() as u64;
+                drop(hosts);
+                for (rank, uploaded) in pending.into_iter().enumerate() {
+                    let t2 = std::time::Instant::now();
+                    ctxs[rank].sync()?;
+                    wait_ns += t2.elapsed().as_nanos() as u64;
+                    weights[rank].layers.push(uploaded);
                 }
             }
-            std::thread::scope(|stage_scope| -> Result<()> {
-                let mut jobs = Vec::with_capacity(RANKS);
-                for (host, slot) in hosts.iter().zip(pinned_pool.iter_mut()) {
-                    let pinned = slot.as_mut().expect("锁页缓冲已分配");
-                    let layer = &host.layers[0];
-                    jobs.push(stage_scope.spawn(move || tp4::stage_layer_into(layer, pinned)));
-                }
-                for job in jobs {
-                    job.join()
-                        .map_err(|_| Error::other("Qwen 锁页暂存线程异常"))??;
-                }
-                Ok(())
-            })?;
-            let mut pending = Vec::with_capacity(RANKS);
-            for (rank, host) in hosts.iter().enumerate() {
-                let pinned = pinned_pool[rank].as_ref().expect("锁页缓冲已分配");
-                pending.push(tp4::enqueue_staged_layer(
-                    &host.layers[0],
-                    ctxs[rank],
-                    pinned,
-                )?);
-            }
-            upload_ns += t1.elapsed().as_nanos() as u64;
-            drop(hosts);
-            for (rank, uploaded) in pending.into_iter().enumerate() {
-                let t2 = std::time::Instant::now();
-                ctxs[rank].sync()?;
-                wait_ns += t2.elapsed().as_nanos() as u64;
-                weights[rank].layers.push(uploaded);
-            }
+            Ok(())
+        })?;
+        if qprof {
+            let (pack_io_ns, pack_hash_ns) = crate::weights::stream_pack::pack_profile_ns();
+            eprintln!(
+                "QWEN_PROFILE loop_ms {:.3} sum_read_ms {:.3} main_recv_ms {:.3} upload_stage_ms {:.3} upload_wait_ms {:.3}",
+                loop_start.elapsed().as_secs_f64() * 1e3,
+                read_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
+                recv_ns as f64 / 1e6,
+                upload_ns as f64 / 1e6,
+                wait_ns as f64 / 1e6
+            );
+            eprintln!(
+                "QWEN_PROFILE pack_io_sum_ms {:.3} pack_hash_sum_ms {:.3}",
+                pack_io_ns as f64 / 1e6,
+                pack_hash_ns as f64 / 1e6
+            );
         }
-        Ok(())
-    })?;
-    if qprof {
-        let (pack_io_ns, pack_hash_ns) = crate::weights::stream_pack::pack_profile_ns();
-        eprintln!(
-            "QWEN_PROFILE loop_ms {:.3} sum_read_ms {:.3} main_recv_ms {:.3} upload_stage_ms {:.3} upload_wait_ms {:.3}",
-            loop_start.elapsed().as_secs_f64() * 1e3,
-            read_ns.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
-            recv_ns as f64 / 1e6,
-            upload_ns as f64 / 1e6,
-            wait_ns as f64 / 1e6
-        );
-        eprintln!(
-            "QWEN_PROFILE pack_io_sum_ms {:.3} pack_hash_sum_ms {:.3}",
-            pack_io_ns as f64 / 1e6,
-            pack_hash_ns as f64 / 1e6
-        );
+        for p in packs.into_iter().flatten() {
+            p.finish()?;
+        }
+        eprintln!("子项计时 Qwen加载 {:.3} s", start.elapsed().as_secs_f64());
+        Ok(Self {
+            config: config.clone(),
+            weights,
+            group,
+            devices,
+        })
     }
-    for p in packs.into_iter().flatten() {
-        p.finish()?;
+
+    fn forward(
+        &self,
+        embeds: &[f32],
+        positions: &[[f32; 3]],
+        deep: &[Vec<u16>],
+    ) -> Result<Vec<f32>> {
+        use crate::weights::load::f16_to_f32_bits;
+        let ctxs: [&crate::runtime::device::RankContext; RANKS] =
+            std::array::from_fn(|rank| &self.devices[rank]);
+        let start = std::time::Instant::now();
+        eprintln!("Qwen TP4 prefill：{} token", positions.len());
+        let result = tp4::prefill_visual(
+            &self.config,
+            &self.weights,
+            &ctxs,
+            &self.group,
+            embeds,
+            positions,
+            deep,
+        )?;
+        eprintln!("子项计时 Qwen前向 {:.3} s", start.elapsed().as_secs_f64());
+        if result[1..].iter().any(|v| v != &result[0]) {
+            return Err(Error::device("Qwen TP4 文本态四卡结果不一致"));
+        }
+        if result[0].iter().any(|bits| bits & 0x7c00 == 0x7c00) {
+            return Err(Error::tensor("context", "Qwen 输出非有限"));
+        }
+        Ok(result[0]
+            .iter()
+            .map(|&bits| f32::from_bits(f16_to_f32_bits(bits)))
+            .collect())
     }
-    eprintln!("子项计时 Qwen加载 {:.3} s", start.elapsed().as_secs_f64());
-    let start = std::time::Instant::now();
-    eprintln!("Qwen TP4 prefill：{} token", positions.len());
-    let result = tp4::prefill_visual(config, &weights, &ctxs, &group, embeds, positions, deep)?;
-    eprintln!("子项计时 Qwen前向 {:.3} s", start.elapsed().as_secs_f64());
-    if result[1..].iter().any(|v| v != &result[0]) {
-        return Err(Error::device("Qwen TP4 文本态四卡结果不一致"));
+}
+
+/// 批量编码期间持有的 Qwen 运行时状态：四卡会话首次按需装载并复用；若
+/// 启用 `H3RT_TEXT_CACHE_DIR`，权重文件的指纹也只计算一次。
+#[cfg(feature = "sm70")]
+pub(crate) struct QwenTp4Runtime {
+    session: Option<QwenTp4Session>,
+    weight_fingerprint: Option<(std::path::PathBuf, [u8; 16])>,
+}
+
+#[cfg(feature = "sm70")]
+impl Default for QwenTp4Runtime {
+    fn default() -> Self {
+        Self {
+            session: None,
+            weight_fingerprint: None,
+        }
     }
-    if result[0].iter().any(|bits| bits & 0x7c00 == 0x7c00) {
-        return Err(Error::tensor("context", "Qwen 输出非有限"));
-    }
-    if let Some(path) = cache {
-        let mut data = vec![0; 16];
-        data.extend(result[0].iter().flat_map(|bits| bits.to_le_bytes()));
-        let check = fingerprint_bytes(&data[16..]);
-        data[..16].copy_from_slice(&check);
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-        use std::io::Write;
-        let mut file = std::fs::File::create_new(&tmp).map_err(|e| Error::io(e.to_string()))?;
-        if let Err(e) = file
-            .write_all(&data)
-            .and_then(|_| std::fs::rename(&tmp, &path))
+}
+
+#[cfg(feature = "sm70")]
+impl QwenTp4Runtime {
+    fn weight_fingerprint(&mut self, path: &Path) -> Result<[u8; 16]> {
+        if self
+            .weight_fingerprint
+            .as_ref()
+            .map(|(cached, _)| cached == path)
+            .unwrap_or(false)
         {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(Error::io(e.to_string()));
+            return Ok(self.weight_fingerprint.as_ref().unwrap().1.clone());
         }
+        let digest = crate::lora::fingerprint::fingerprint_file(path)?;
+        self.weight_fingerprint = Some((path.to_path_buf(), digest.clone()));
+        Ok(digest)
     }
-    Ok(result[0]
-        .iter()
-        .map(|&bits| f32::from_bits(f16_to_f32_bits(bits)))
-        .collect())
+
+    /// 编码一次 Qwen：首次按需装载，之后复用同一份四卡权重；显式
+    /// `H3RT_TEXT_CACHE_DIR` 命中时直接返回校验过的 context。
+    pub(crate) fn encode(
+        &mut self,
+        config: &QwenConfig,
+        source: &WeightSource,
+        embeds: &[f32],
+        positions: &[[f32; 3]],
+        deep: &[Vec<u16>],
+    ) -> Result<Vec<f32>> {
+        use crate::weights::load::f16_to_f32_bits;
+        let path = match source {
+            WeightSource::Bf16(p) | WeightSource::Fp16(p) | WeightSource::Int4ConvRot(p) => p,
+        };
+        // 显式启用的本机调试缓存。绑定完整权重、配置、输入嵌入与位置；仅保存真实四卡结果。
+        use crate::lora::fingerprint::{Fnv128, fingerprint_bytes};
+        let cache = if let Some(dir) = std::env::var_os("H3RT_TEXT_CACHE_DIR") {
+            let mut hash = Fnv128::new();
+            hash.update(format!("h3-text-v1:{config:?}:{source:?}").as_bytes());
+            hash.update(&self.weight_fingerprint(path)?);
+            for level in deep {
+                hash.update(by16(level));
+            }
+            for v in embeds.iter().chain(positions.iter().flatten()) {
+                hash.update(&v.to_le_bytes());
+            }
+            let file =
+                Path::new(&dir).join(format!("{:032x}.ctx", u128::from_le_bytes(hash.finish())));
+            if file.is_file() {
+                let data = std::fs::read(&file).map_err(|e| Error::io(e.to_string()))?;
+                if data.len() != 16 + embeds.len() * 2
+                    || fingerprint_bytes(&data[16..]) != data[..16]
+                {
+                    return Err(Error::spec("Qwen context 缓存长度或校验不符"));
+                }
+                eprintln!("复用已校验的 Qwen TP4 context");
+                return Ok(data[16..]
+                    .chunks_exact(2)
+                    .map(|b| f32::from_bits(f16_to_f32_bits(u16::from_le_bytes([b[0], b[1]]))))
+                    .collect());
+            }
+            Some(file)
+        } else {
+            None
+        };
+        if self.session.is_none() {
+            self.session = Some(QwenTp4Session::load(config, source)?);
+        }
+        let values = self
+            .session
+            .as_ref()
+            .expect("上方已按需装载 Qwen TP4 会话")
+            .forward(embeds, positions, deep)?;
+        if let Some(path) = cache {
+            let mut raw = Vec::with_capacity(16 + values.len() * 2);
+            raw.extend_from_slice(&[0u8; 16]);
+            for value in &values {
+                let bits = crate::weights::load::f32_to_f16_bits(*value);
+                raw.extend_from_slice(&bits.to_le_bytes());
+            }
+            let check = fingerprint_bytes(&raw[16..]);
+            raw[..16].copy_from_slice(&check);
+            let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+            use std::io::Write;
+            let mut file = std::fs::File::create_new(&tmp).map_err(|e| Error::io(e.to_string()))?;
+            if let Err(e) = file
+                .write_all(&raw)
+                .and_then(|_| std::fs::rename(&tmp, &path))
+            {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(Error::io(e.to_string()));
+            }
+        }
+        Ok(values)
+    }
 }

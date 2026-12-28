@@ -41,6 +41,37 @@ fn touch_model_tree(root: &std::path::Path) {
     }
 }
 
+fn write_minimal_request(
+    dir: &std::path::Path,
+    name: &str,
+    prompt: &str,
+    seed: u64,
+) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join(name);
+    let quoted_prompt = format!("\"{}\"", prompt.replace('\\', "\\\\").replace('"', "\\\""));
+    let body = format!(
+        r#"{{
+          "family": "ref2va",
+          "prompt": {quoted_prompt},
+          "width": 32,
+          "height": 32,
+          "frames": 24,
+          "seed": {seed},
+          "steps": 2,
+          "models": {{
+            "dit": "diffusion_models/minimax_h3_ref2va_pruned_bf16.safetensors",
+            "text": "text_encoders/qwen3vl_32b_minimax_h3_int4_convrot.safetensors",
+            "video_vae": "vae/minimax_h3_video_vae_fp16.safetensors",
+            "audio_vae": "vae/minimax_h3_audio_vae_fp32.safetensors"
+          }},
+          "output": "{name}.mp4"
+        }}"#
+    );
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
 fn run_cli(args: &[&str]) -> (i32, String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_v100h3rt"))
         .args(args)
@@ -542,17 +573,9 @@ fn write_e2e_bf16(dir: &std::path::Path, name: &str, tensors: &[(String, Vec<usi
     common::write_short(dir, name, &header, &data);
 }
 
-/// 完整 host-reference 编码：DiT 仅头部（数据区全零，任何张量数据读取都
-/// 是零）+ 空 VAE 文件（打开头部即失败）。测试通过即证明 encode-prompt
-/// 不加载 DiT/VAE 权重、不进入采样，只保存提示词文件且不生成视频。
-#[test]
-fn encode_prompt_host_reference_end_to_end() {
-    use v100h3rt::pipeline::prompt_store::PromptStore;
-    use v100h3rt::text::Tag;
+fn write_host_reference_e2e_models(root: &std::path::Path) -> std::path::PathBuf {
     use v100h3rt::text::bpe::Tokenizer;
 
-    let dir = TempDir::new("encode-e2e");
-    let root = &dir.0;
     for sub in ["diffusion_models", "text_encoders", "vae"] {
         std::fs::create_dir_all(root.join(sub)).unwrap();
     }
@@ -683,6 +706,20 @@ fn encode_prompt_host_reference_end_to_end() {
         ),
     )
     .unwrap();
+    cfg
+}
+
+/// 完整 host-reference 编码：DiT 仅头部（数据区全零，任何张量数据读取都
+/// 是零）+ 空 VAE 文件（打开头部即失败）。测试通过即证明 encode-prompt
+/// 不加载 DiT/VAE 权重、不进入采样，只保存提示词文件且不生成视频。
+#[test]
+fn encode_prompt_host_reference_end_to_end() {
+    use v100h3rt::pipeline::prompt_store::PromptStore;
+    use v100h3rt::text::Tag;
+
+    let dir = TempDir::new("encode-e2e");
+    let root = &dir.0;
+    let cfg = write_host_reference_e2e_models(root);
     let output = root.join("prompt.safetensors");
     let (code, stdout, stderr) = run_cli(&[
         "encode-prompt",
@@ -842,4 +879,166 @@ fn saved_prompt_accepted_in_both_modes_and_rejected_before_execution() {
         stderr.contains("打开 DiT 权重失败"),
         "DiT 头须在执行器构造前校验失败: {stderr}"
     );
+}
+
+// ---------------- encode-prompts / generate-batch ----------------
+
+#[test]
+fn batch_commands_are_documented_and_validate_required_flags() {
+    let (code, _stdout, help) = run_cli(&["--help"]);
+    assert_eq!(code, 0);
+    for expected in [
+        "encode-prompts",
+        "generate-batch",
+        "--requests-dir",
+        "--prompt-dir",
+    ] {
+        assert!(help.contains(expected), "help 缺 {expected}: {help}");
+    }
+    for command in ["encode-prompts", "generate-batch"] {
+        let (code, _stdout, _stderr) = run_cli(&[command, "--help"]);
+        assert_eq!(code, 0);
+    }
+
+    let (code, _stdout, stderr) = run_cli(&["encode-prompts"]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("缺少 --requests-dir"), "{stderr}");
+
+    let (code, _stdout, stderr) = run_cli(&["generate-batch"]);
+    assert_eq!(code, 1);
+    assert!(stderr.contains("缺少 --prompt-dir"), "{stderr}");
+}
+
+#[test]
+fn encode_prompts_host_reference_end_to_end_and_generate_batch_preflights() {
+    use v100h3rt::pipeline::prompt_store::PromptStore;
+
+    let dir = TempDir::new("batch-e2e");
+    let root = &dir.0;
+    let cfg = write_host_reference_e2e_models(root);
+    let requests_dir = root.join("requests");
+    write_minimal_request(
+        &requests_dir,
+        "01-cat.json",
+        "a cat sits on the windowsill",
+        11,
+    );
+    write_minimal_request(&requests_dir, "02-dog.json", "a dog runs in grass", 22);
+    let prompt_bank = root.join("prompt-bank");
+
+    let args = [
+        "encode-prompts",
+        "--requests-dir",
+        requests_dir.to_str().unwrap(),
+        "--output-dir",
+        prompt_bank.to_str().unwrap(),
+        "--catalog-root",
+        root.to_str().unwrap(),
+        "--backend-config",
+        cfg.to_str().unwrap(),
+        "--host-reference",
+    ];
+    let (code, stdout, stderr) = run_cli(&args);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("批量编码完成：2 条"), "{stdout}");
+    assert!(prompt_bank.join("batch.json").is_file());
+    for id in ["01-cat", "02-dog"] {
+        let prompt_path = prompt_bank
+            .join("prompts")
+            .join(format!("{id}.safetensors"));
+        let request_path = prompt_bank.join("requests").join(format!("{id}.json"));
+        assert!(prompt_path.is_file(), "缺 {}", prompt_path.display());
+        assert!(request_path.is_file(), "缺 {}", request_path.display());
+        let store = PromptStore::load(&prompt_path, Some(16)).unwrap();
+        assert!(store.token_count > 0);
+        let request = v100h3rt::pipeline::execute::GenerateRequest::read(&request_path).unwrap();
+        assert_eq!(store.prompt_text, request.prompt);
+        assert_eq!(
+            request.output,
+            std::path::PathBuf::from(format!("../outputs/{id}.mp4"))
+        );
+    }
+    let manifest = std::fs::read_to_string(prompt_bank.join("batch.json")).unwrap();
+    assert!(manifest.contains("v100h3rt-batch-v1"), "{manifest}");
+
+    // 默认拒绝覆盖已有批量目录；--overwrite 可完整重建。
+    let (code, _stdout, stderr) = run_cli(&args);
+    assert_eq!(code, 1, "stderr={stderr}");
+    assert!(stderr.contains("--overwrite"), "{stderr}");
+    let mut overwrite_args = args.to_vec();
+    overwrite_args.push("--overwrite");
+    let (code, stdout, stderr) = run_cli(&overwrite_args);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+
+    // 输出成品冲突在模型执行前拒绝（也证明 generate-batch 已读出 id 对应的请求）。
+    let videos = root.join("videos");
+    std::fs::create_dir_all(&videos).unwrap();
+    std::fs::write(videos.join("01-cat.mp4"), b"keep").unwrap();
+    let (code, _stdout, stderr) = run_cli(&[
+        "generate-batch",
+        "--prompt-dir",
+        prompt_bank.to_str().unwrap(),
+        "--catalog-root",
+        root.to_str().unwrap(),
+        "--output-dir",
+        videos.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 1, "stderr={stderr}");
+    assert!(stderr.contains("输出文件已存在"), "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(videos.join("01-cat.mp4")).unwrap(),
+        "keep"
+    );
+
+    // 默认构建没有 GPU：整批提示词与请求预检通过后，才在模型执行前门控。
+    #[cfg(not(feature = "sm70"))]
+    {
+        let (code, stdout, stderr) = run_cli(&[
+            "generate-batch",
+            "--prompt-dir",
+            prompt_bank.to_str().unwrap(),
+            "--catalog-root",
+            root.to_str().unwrap(),
+            "--output-dir",
+            root.join("fresh-output").to_str().unwrap(),
+        ]);
+        assert_eq!(code, 2, "stdout={stdout}\nstderr={stderr}");
+        assert!(stdout.contains("sm70"), "{stdout}");
+        assert!(!root.join("fresh-output").exists());
+    }
+}
+
+#[test]
+fn batch_encode_rejects_mixed_model_sets_before_writing_output() {
+    let dir = TempDir::new("batch-mixed");
+    let root = &dir.0;
+    let cfg = write_host_reference_e2e_models(root);
+    let requests_dir = root.join("requests");
+    write_minimal_request(&requests_dir, "a.json", "first", 1);
+    let second = write_minimal_request(&requests_dir, "b.json", "second", 2);
+    let mut body = std::fs::read_to_string(&second).unwrap();
+    body = body.replace("pruned_bf16.safetensors", "pruned_int8_convrot.safetensors");
+    std::fs::write(&second, body).unwrap();
+    let alt = root.join("diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors");
+    std::fs::copy(
+        root.join("diffusion_models/minimax_h3_ref2va_pruned_bf16.safetensors"),
+        &alt,
+    )
+    .unwrap();
+    let prompt_bank = root.join("bank");
+    let (code, _stdout, stderr) = run_cli(&[
+        "encode-prompts",
+        "--requests-dir",
+        requests_dir.to_str().unwrap(),
+        "--output-dir",
+        prompt_bank.to_str().unwrap(),
+        "--catalog-root",
+        root.to_str().unwrap(),
+        "--backend-config",
+        cfg.to_str().unwrap(),
+        "--host-reference",
+    ]);
+    assert_eq!(code, 1, "stderr={stderr}");
+    assert!(stderr.contains("模型/turbo/steps 不一致"), "{stderr}");
+    assert!(!prompt_bank.exists(), "预检失败不应留下半成品目录");
 }
